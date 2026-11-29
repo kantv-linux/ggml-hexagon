@@ -57,6 +57,7 @@ if (GGML_HEXAGON_USE_MEMPOOL)
 
     ggml_add_backend_library(${TARGET_NAME}
         ggml-hexagon-fastrpc.cpp
+        htp-repack.cpp
         htp-kparams.cpp
         htp-kparams.h
         htp-lower.cpp

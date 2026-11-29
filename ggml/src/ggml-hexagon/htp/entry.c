@@ -41,8 +41,9 @@ atomic_uint htp_thread_count = 0;
 // Queue capacity/stack sizes: mirror htp/main.c
 #define HMX_QUEUE_CAPACITY              128
 #define HMX_QUEUE_STACK_SIZE            16384
-#define WORK_QUEUE_CAPACITY             16
 #define WORK_QUEUE_STACK_SIZE           16384
+#define DMA_PROXY_CAPACITY              64
+#define DMA_PROXY_STACK_SIZE            16384
 
 // Max dst len for prior-dst skip (bit 1): single cacheline only.
 // Larger ranges risk stale L2 reads from async DMA/HMX paths.
@@ -1018,10 +1019,13 @@ static inline void hex_tensor_to_dsptensor(const hex_tensor_desc * ht,
 // dsptensor step for op dispatch. Mirrors htp/main.c prep_tensor: data pointer
 // is computed from mempool base + offset.
 // hex_tensor_desc.flags uses the fastrpc cache encoding (0=ION, 1=mirrored,
-// 2=weight); htp_tensor.flags uses HTP_TENSOR_* bits. Kernels pick tiled vs
-// flat matmul via htp_tensor_is_tiled(), so the repack marker must be
-// translated here (PR-30635 dropped HTP_TYPE_*_TILED). Only quantized types
-// are stored in tiled layout; F16/F32/BF16 stay flat even when flagged weight.
+// 2=weight, 3=weight+tiled-repacked); htp_tensor.flags uses HTP_TENSOR_* bits.
+// Kernels pick tiled vs flat matmul via htp_tensor_is_tiled(), so the repack
+// marker must be translated here (PR-30635 dropped HTP_TYPE_*_TILED).
+// flags==2 fallback: only quantized types imply tiled storage; F16/F32/BF16
+// with flags==2 are raw (non-repacked) and stay flat. flags==3 marks tensors
+// actually repacked to tile layout (htp_repack_tensor_tiled), including
+// F16/F32/BF16 lowered to F16 tiles.
 static inline bool htp_storage_type_is_tiled(int type) {
     switch (type) {
         case HTP_TYPE_Q4_0:
@@ -1049,10 +1053,14 @@ static inline void hex_tensor_to_htp_tensor(const hex_tensor_desc * ht,
     htp->size  = (uint32_t)ht->data_len;
     htp->flags = 0;
     if (ht->flags == 2) {
+        // plain weight: do NOT infer TILED from the storage type. Raw quantized
+        // tensors (views over tables, heap mirrors) must stay on the flat path;
+        // only flags==3 marks data that was actually repacked to tile layout.
         htp->flags |= HTP_TENSOR_WEIGHT;
-        if (htp_storage_type_is_tiled(ht->type)) {
-            htp->flags |= HTP_TENSOR_TILED;
-        }
+    } else if (ht->flags == 3) {
+        // weight + tiled-repacked: data is tile layout for every type,
+        // including F16/F32/BF16 lowered to F16 tiles
+        htp->flags |= HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED;
     }
     htp->type  = (uint16_t)ht->type;
     htp->bi    = 0;
@@ -1175,6 +1183,25 @@ static int ggml_op_to_htp_op(int32_t ggml_op, const int32_t * op_params,
 // Eliminates per-op dsptensor_to_htp_tensor() calls and stack-allocated
 // src_ht/dst_ht arrays. Mirrors htp/main.c proc_op_req: direct tensor
 // table indexing (tens + op->src[i]).
+static void octx_dump_matmul(const char * tag, unsigned op, const void * kp,
+                             const struct htp_tensor * s0, const struct htp_tensor * s1, const struct htp_tensor * dd) {
+    static int s_n = 0;
+    if (s_n >= 5) return;
+    s_n++;
+    // GGMLHEXAGON_LOG_ALWAYS: DSP-side printf does not reach the AP log capture
+    GGMLHEXAGON_LOG_ALWAYS("[OCTX-DUMP] %s op=%u ktype=%u | s0 d=%llx sz=%llu fl=%llx ty=%llu ne=%llu,%llu,%llu,%llu nb=%llu,%llu,%llu,%llu | s1 d=%llx sz=%llu fl=%llx ty=%llu ne=%llu,%llu,%llu,%llu nb=%llu,%llu,%llu,%llu | d d=%llx sz=%llu fl=%llx ty=%llu ne=%llu,%llu,%llu,%llu nb=%llu,%llu,%llu,%llu\n",
+        tag, op, kp ? (unsigned)((const uint8_t *) kp)[0] : 0u,
+        (unsigned long long)(s0 ? s0->data : 0), (unsigned long long)(s0 ? s0->size : 0), (unsigned long long)(s0 ? s0->flags : 0), (unsigned long long)(s0 ? s0->type : 0),
+        (unsigned long long)(s0 ? s0->ne[0] : 0), (unsigned long long)(s0 ? s0->ne[1] : 0), (unsigned long long)(s0 ? s0->ne[2] : 0), (unsigned long long)(s0 ? s0->ne[3] : 0),
+        (unsigned long long)(s0 ? s0->nb[0] : 0), (unsigned long long)(s0 ? s0->nb[1] : 0), (unsigned long long)(s0 ? s0->nb[2] : 0), (unsigned long long)(s0 ? s0->nb[3] : 0),
+        (unsigned long long)(s1 ? s1->data : 0), (unsigned long long)(s1 ? s1->size : 0), (unsigned long long)(s1 ? s1->flags : 0), (unsigned long long)(s1 ? s1->type : 0),
+        (unsigned long long)(s1 ? s1->ne[0] : 0), (unsigned long long)(s1 ? s1->ne[1] : 0), (unsigned long long)(s1 ? s1->ne[2] : 0), (unsigned long long)(s1 ? s1->ne[3] : 0),
+        (unsigned long long)(s1 ? s1->nb[0] : 0), (unsigned long long)(s1 ? s1->nb[1] : 0), (unsigned long long)(s1 ? s1->nb[2] : 0), (unsigned long long)(s1 ? s1->nb[3] : 0),
+        (unsigned long long)(dd ? dd->data : 0), (unsigned long long)(dd ? dd->size : 0), (unsigned long long)(dd ? dd->flags : 0), (unsigned long long)(dd ? dd->type : 0),
+        (unsigned long long)(dd ? dd->ne[0] : 0), (unsigned long long)(dd ? dd->ne[1] : 0), (unsigned long long)(dd ? dd->ne[2] : 0), (unsigned long long)(dd ? dd->ne[3] : 0),
+        (unsigned long long)(dd ? dd->nb[0] : 0), (unsigned long long)(dd ? dd->nb[1] : 0), (unsigned long long)(dd ? dd->nb[2] : 0), (unsigned long long)(dd ? dd->nb[3] : 0));
+}
+
 static void build_htp_octx(
     struct htp_ops_context * octx,
     enum htp_op_code htp_op,
@@ -1183,13 +1210,7 @@ static void build_htp_octx(
     const int32_t src_idx[HTP_OP_MAX_INPUTS],
     const int32_t dst_idx[HTP_OP_MAX_OUTPUTS]) {
 
-    // Zero only spad pointers and flags; execute_op reads these
-    // unconditionally on some paths. Avoid full-struct memset which
-    // is wasted on fields we immediately overwrite.
     octx->flags = 0;
-    octx->src0_spad.src = NULL;
-    octx->src1_spad.src = NULL;
-    octx->dst_spad.src  = NULL;
 
     octx->ctx = g_dsp_ctx->htp_ctx;
     octx->op  = htp_op;
@@ -1282,7 +1303,7 @@ static bool build_mm_hmx_params(struct htp_ops_context * octx,
 
         size_t m_chunk_cand = 0, n_chunk_cand = 0, vtcm_size_cand = 0;
         if (htp_mm_hmx_compute_chunks(vtcm_budget, overhead, cost_n, cost_m, cost_mn,
-                                      (size_t) ne11_padded, (size_t) ne01_padded,
+                                      (size_t) ne11_padded, (size_t) ne01_padded, HTP_MM_HMX_TILE_N_ROWS,
                                       (size_t) ne01_padded * HTP_MM_HMX_COST_W_DEQUANT,
                                       (size_t) ne11 * HTP_MM_HMX_COST_A_CONVERT,
                                       &m_chunk_cand, &n_chunk_cand, &vtcm_size_cand) == 0) {
@@ -1324,6 +1345,14 @@ static bool build_mm_hmx_params(struct htp_ops_context * octx,
     // Used by HMX kernels for activation DMA/work split (matmul-ops.c).
     kparams->div_n_act_hvx  = init_fastdiv_values((uint32_t) best_act_threads);
     kparams->div_ne00_padded    = init_fastdiv_values((uint32_t) ne00_padded);
+    {
+        // K superblocks (1 for FP16 HMX) + K-tile count for the kernel's tile-loop fastdivs
+        const uint32_t hmx_n_groups = 1;
+        const uint32_t n_k_tiles    = (ne00_padded > 0) ? ((uint32_t) ne00_padded / 32u) : 1u;
+        kparams->hmx_n_groups       = (int32_t) hmx_n_groups;
+        kparams->div_hmx_n_groups   = init_fastdiv_values(hmx_n_groups);
+        kparams->div_n_k_tiles      = init_fastdiv_values(n_k_tiles > 0 ? n_k_tiles : 1u);
+    }
     return true;
 }
 
@@ -1760,6 +1789,14 @@ int ggml_htp_close(remote_handle64 handle) {
             ctx->htp_ctx->ddr_spad_base = NULL;
             ctx->htp_ctx->ddr_spad_size = 0;
         }
+        if (ctx->htp_ctx->dma_proxy) {
+            dma_proxy_free(ctx->htp_ctx->dma_proxy);
+            ctx->htp_ctx->dma_proxy = NULL;
+        }
+        if (ctx->dma_proxy_buf) {
+            free(ctx->dma_proxy_buf);
+            ctx->dma_proxy_buf = NULL;
+        }
         free(ctx->htp_ctx);
         ctx->htp_ctx = NULL;
     }
@@ -1858,6 +1895,14 @@ AEEResult ggml_htp_setclocks(remote_handle64 handle, int32 diag_info, int32 requ
             g_dsp_ctx->htp_ctx->ddr_spad_base = NULL;
             g_dsp_ctx->htp_ctx->ddr_spad_size = 0;
         }
+        if (g_dsp_ctx->htp_ctx->dma_proxy) {
+            dma_proxy_free(g_dsp_ctx->htp_ctx->dma_proxy);
+            g_dsp_ctx->htp_ctx->dma_proxy = NULL;
+        }
+        if (g_dsp_ctx->dma_proxy_buf) {
+            free(g_dsp_ctx->dma_proxy_buf);
+            g_dsp_ctx->dma_proxy_buf = NULL;
+        }
         memset(g_dsp_ctx->htp_ctx, 0, sizeof(*g_dsp_ctx->htp_ctx));
         g_dsp_ctx->htp_ctx->vtcm_base      = (uint8_t *)g_dsp_ctx->vtcm_base;
         g_dsp_ctx->htp_ctx->vtcm_size      = g_dsp_ctx->vtcm_size;
@@ -1890,10 +1935,18 @@ AEEResult ggml_htp_setclocks(remote_handle64 handle, int32 diag_info, int32 requ
 
         // dma queues first: work_queue_init/hmx thread binding captures
         // dma[tid]/trace[tid] at init time (htp_thread_init).
+        // Thread ids are consumed by work_queue (thread_counts of them), the
+        // HMX queue re-bind and dma_proxy (one each), so create slots for all.
+        const int n_dmas = (int) g_dsp_ctx->thread_counts + 2;
+        if (n_dmas > HTP_MAX_NTHREADS) {
+            GGMLHEXAGON_LOG_ERROR("thread_counts %d leaves no thread id for HMX/dma_proxy (max %d)",
+                                  (int) g_dsp_ctx->thread_counts, HTP_MAX_NTHREADS);
+            return AEE_EFAILED;
+        }
         size_t dma_size  = dma_queue_sizeof(256);
         size_t dma_align = dma_queue_alignof();
         AEEResult wp     = AEE_SUCCESS;
-        for (int i = 0; i < g_dsp_ctx->thread_counts; i++) {
+        for (int i = 0; i < n_dmas; i++) {
             void * dma_buf = memalign(dma_align, dma_size);
             if (dma_buf) {
                 g_dsp_ctx->htp_ctx->dma[i] = dma_queue_init(dma_buf, 256,
@@ -1914,22 +1967,24 @@ AEEResult ggml_htp_setclocks(remote_handle64 handle, int32 diag_info, int32 requ
                 break;
             }
         }
-        printf("htp_ctx dma_queue created x%d (single)\n", g_dsp_ctx->thread_counts);
+        printf("htp_ctx dma_queue created x%d (single)\n", n_dmas);
         if (wp != AEE_SUCCESS) {
             GGMLHEXAGON_LOG_ERROR("dma_queue_init failed (wp=%d)", wp);
             return wp;
         }
 
+        // shared kernels call htp_tensor_read(&ctx->main_th, ...): wire dma_q/trace like main.c
+        g_dsp_ctx->htp_ctx->main_th = (htp_thread_t) { 0, g_dsp_ctx->htp_ctx->dma[0], &g_dsp_ctx->htp_ctx->trace[0] };
+
         // work_queue: backing buffer holds worker stacks + queue struct.
         size_t wq_size  = work_queue_sizeof((uint32_t)g_dsp_ctx->thread_counts,
-                                            WORK_QUEUE_CAPACITY, WORK_QUEUE_STACK_SIZE);
+                                            WORK_QUEUE_STACK_SIZE);
         size_t wq_align = work_queue_alignof();
         void * wq_buf   = memalign(wq_align, wq_size);
         if (wq_buf) {
             htp_thread_reset();
             g_dsp_ctx->htp_ctx->hvx_queue = work_queue_init(wq_buf,
                                                               (uint32_t)g_dsp_ctx->thread_counts,
-                                                              WORK_QUEUE_CAPACITY,
                                                               WORK_QUEUE_STACK_SIZE,
                                                               g_dsp_ctx->htp_ctx->dma,
                                                               g_dsp_ctx->htp_ctx->trace);
@@ -1955,6 +2010,25 @@ AEEResult ggml_htp_setclocks(remote_handle64 handle, int32 diag_info, int32 requ
         if (g_dsp_ctx->htp_ctx->hmx_queue) {
             htp_thread_init(&((struct hmx_queue_s *)g_dsp_ctx->htp_ctx->hmx_queue)->th,
                             g_dsp_ctx->htp_ctx->dma, g_dsp_ctx->htp_ctx->trace);
+        }
+
+        // matmul weight prefetch pipeline
+        size_t dp_size  = dma_proxy_sizeof(DMA_PROXY_CAPACITY, DMA_PROXY_STACK_SIZE);
+        size_t dp_align = dma_proxy_alignof();
+        void * dp_buf   = memalign(dp_align, dp_size);
+        if (dp_buf) {
+            g_dsp_ctx->htp_ctx->dma_proxy = dma_proxy_init(dp_buf, DMA_PROXY_CAPACITY, DMA_PROXY_STACK_SIZE,
+                                                           g_dsp_ctx->htp_ctx->dma, g_dsp_ctx->htp_ctx->trace);
+            if (g_dsp_ctx->htp_ctx->dma_proxy) {
+                g_dsp_ctx->dma_proxy_buf = dp_buf;
+            } else {
+                free(dp_buf);
+                GGMLHEXAGON_LOG_ERROR("dma_proxy_init failed");
+                return AEE_EFAILED;
+            }
+        } else {
+            GGMLHEXAGON_LOG_ERROR("dma_proxy memalign failed");
+            return AEE_ENOMEMORY;
         }
     }
 
@@ -2032,6 +2106,12 @@ static void dsp_queues_wakeup(void) {
 
 static void dsp_queues_suspend(void) {
     struct htp_context * htp = g_dsp_ctx->htp_ctx;
+    // Drain the weight-prefetch proxy first (mirror htp/main.c): in-flight
+    // dma_proxy_push DMAs must land before the batch returns, or the next
+    // batch reuses VTCM under them and reads stale tiles.
+    if (htp->dma_proxy) {
+        dma_proxy_flush(htp->dma_proxy);
+    }
     if (htp->hmx_queue) {
         hmx_queue_suspend(htp->hmx_queue);
         hmx_queue_flush(htp->hmx_queue);
@@ -2364,6 +2444,13 @@ AEEResult ggml_htp_execute_batch(remote_handle64 h, uint32_t batch_offset, uint3
             }
         }
 
+        // TEMP DEBUG (matmul tensor-view diff): remove after the 2026-11-22..29 adapt
+        if (htp_op == HTP_OP_MUL_MAT || htp_op == HTP_OP_MUL_MAT_ID ||
+            htp_op == HTP_OP_MUL_MAT_NX || htp_op == HTP_OP_MUL_MAT_ID_NX) {
+            octx_dump_matmul("mem", (unsigned) htp_op, octx.kernel_params,
+                             octx.src[0], octx.src[1], octx.dst);
+        }
+
         if (htp_op == HTP_OP_FLASH_ATTN_EXT) {
             const int32_t kp_kernel_type = octx.kernel_params[0];
             /* AP always precomputes FA params; kernel_type==UNSUPPORTED means
@@ -2378,8 +2465,8 @@ AEEResult ggml_htp_execute_batch(remote_handle64 h, uint32_t batch_offset, uint3
 
         if (htp_op == HTP_OP_GATED_DELTA_NET) {
             const struct htp_gdn_kernel_params * gk = (const struct htp_gdn_kernel_params *) octx.kernel_params;
-            GGMLHEXAGON_LOG_VERBOSE("[DSP-GDN-KP] op%u ktype=%u pipe=%u ch=%u nch=%u bh=%u nth=%u",
-                                    i, gk->kernel_type, gk->pipeline, gk->chunk_size, gk->n_chunks,
+            GGMLHEXAGON_LOG_VERBOSE("[DSP-GDN-KP] op%u ktype=%u ch=%u nch=%u bh=%u nth=%u",
+                                    i, gk->kernel_type, gk->chunk_size, gk->n_chunks,
                                     gk->n_heads_batch, gk->n_hvx);
             GGMLHEXAGON_LOG_VERBOSE("[DSP-GDN-KP] op%u Sv=%u H=%u nt=%u ns=%u K=%u rows=%u kda=%u vtcm=%u",
                                     i, gk->S_v, gk->H, gk->n_tokens, gk->n_seqs, gk->K,
@@ -2429,11 +2516,6 @@ AEEResult ggml_htp_execute_batch(remote_handle64 h, uint32_t batch_offset, uint3
                 i, dp[0], dp[1], dp[2], dp[3], dp[16], dp[17], dp[18], dp[19]);
         }
 #endif
-
-        // Clear spad refs (matches proc_op_req post-execute cleanup)
-        octx.src0_spad.src = NULL;
-        octx.src1_spad.src = NULL;
-        octx.dst_spad.src  = NULL;
 
         if (op_ret != HTP_STATUS_OK) {
             const char * st_name =

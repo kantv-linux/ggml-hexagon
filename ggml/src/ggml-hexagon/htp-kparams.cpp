@@ -1019,6 +1019,28 @@ finalize:
     kparams->div_r3       = init_fastdiv_values(ne03 > 0 ? ne13 / ne03 : 1);
     kparams->div_ne12     = init_fastdiv_values(ne12);
 
+    // TEMP DEBUG (kparams-vs-fastrpc diff): remove after the 2026-11-22..29 adapt
+    {
+        static int s_dump_count = 0;
+        if (s_dump_count < 40) {
+            s_dump_count++;
+            printf("[KPARAMS-DUMP] wtype=%d ktype=%u pipe=%u nhmx=%u nhvx=%u nact=%d npref=%u nw=%u glu=%u mc=%d nc=%d tile=%d atile=%d actrow=%d vtcm=%d bias=%d hmxng=%d dkt=%u,%u dng=%u,%u dne00=%u,%u dnact=%u,%u s0=%d,%d,%d,%d/%d s1=%d,%d,%d,%d/%d d=%d,%d,%d,%d/%d\n",
+                wtype, (unsigned) kparams->kernel_type, (unsigned) kparams->pipeline,
+                (unsigned) kparams->n_hmx, (unsigned) kparams->n_hvx, (int) kparams->n_act_hvx,
+                (unsigned) kparams->n_prefetch, (unsigned) kparams->n_weights, (unsigned) kparams->glu_op,
+                (int) kparams->m_chunk, (int) kparams->n_chunk,
+                (int) kparams->tile_size, (int) kparams->aligned_tile_size, (int) kparams->act_row_size,
+                (int) kparams->vtcm_size, (int) kparams->vtcm_bias_size, (int) kparams->hmx_n_groups,
+                kparams->div_n_k_tiles.mp, kparams->div_n_k_tiles.l,
+                kparams->div_hmx_n_groups.mp, kparams->div_hmx_n_groups.l,
+                kparams->div_ne00_padded.mp, kparams->div_ne00_padded.l,
+                kparams->div_n_act_hvx.mp, kparams->div_n_act_hvx.l,
+                (int) src0->ne[0], (int) src0->ne[1], (int) src0->ne[2], (int) src0->ne[3], (int) src0->type,
+                (int) src1->ne[0], (int) src1->ne[1], (int) src1->ne[2], (int) src1->ne[3], (int) src1->type,
+                (int) dst->ne[0], (int) dst->ne[1], (int) dst->ne[2], (int) dst->ne[3], (int) dst->type);
+        }
+    }
+
     if (kparams->kernel_type == HTP_MM_KERNEL_UNSUPPORTED || (size_t) kparams->vtcm_size > vtcm_budget) {
         HEX_VERBOSE("ggml-hex: %s supported %s VTCM size needed (%d) > budget (%zu)\n",
                     htp_session_name(sess), is_matmul_id ? "MUL_MAT_ID" : "MUL_MAT", kparams->vtcm_size, vtcm_budget);

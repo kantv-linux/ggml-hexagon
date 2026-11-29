@@ -18,7 +18,7 @@ extern "C" {
 
 #define SIZE_IN_MB                     (1 << 20)
 
-#define GGML_HEXAGON_VERSION           "0.7.3"
+#define GGML_HEXAGON_VERSION           "0.7.4"
 
 /* Op-level profiling is disabled by default
  * Compile with -DHEX_OP_PROF=1 to enable */
@@ -193,6 +193,10 @@ struct dsp_context {
     // Backing buffer for hmx_queue (NULL if hmx_queue is owned externally).
     // Allocated via memalign in ggml_htp_setclocks and freed in ggml_htp_close.
     void * hmx_queue_buf;
+
+    // Backing buffer for dma_proxy (matmul weight prefetch), allocated in
+    // ggml_htp_setclocks and freed in ggml_htp_close.
+    void * dma_proxy_buf;
 
     // mempool
     void * mempool_dsp_base;

@@ -79,6 +79,7 @@
 #include "ggml-hexagon.h"
 #include "ggml-impl.h"
 #include "ggml-quants.h"
+#include "htp-repack.h"
 #include "htp/htp-ops.h"
 #include "htp/dsp-ctx.h"
 #include "htp/matmul-ops.h"
@@ -128,7 +129,7 @@ int    opt_power_mode = HTP_POWER_MODE_BURST;
 size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;
 size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024;
 size_t opt_mbuf_total  = 0;
-int    opt_mm_select   = 2;   // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+int    opt_mm_select   = 3;   // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_fa_select   = 2;   // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_li_select   = 2;   // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
 int    opt_fa_split    = 1;   // 1 = head-split + team-split (default), 0 = off
@@ -1198,6 +1199,17 @@ static void ggmlhexagon_load_cfg() {
     }
     opt_ssm_select = g_hexagon_appcfg.ssm_select;
 
+    {
+        const char * str_rt_repack = getenv("GGML_HEXAGON_RT_REPACK");
+        if (str_rt_repack && str_rt_repack[0]) {
+            opt_rt_repack = atoi(str_rt_repack);
+        }
+        if (opt_rt_repack < 0 || opt_rt_repack > 2) {
+            GGMLHEXAGON_LOG_WARN("invalid rt_repack %d, reset to 1", opt_rt_repack);
+            opt_rt_repack = 1;
+        }
+    }
+
     if (cfg_loaded) {
         GGMLHEXAGON_LOG_ALWAYS("load backend's runtime settings from %s", cfg_filename.c_str());
     } else {
@@ -1501,17 +1513,13 @@ static inline bool ggml_hexagon_is_repack_type(enum ggml_type type) {
            type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0;
 }
 
-// Some weight types are stored in the repack buffer in a different format
-// than their logical ggml type (BF16 as F16, Q4_K/Q5_K/Q6_K as Q4_0); the NPU
-// kernels only see the storage type. Q4_K/Q5_K/Q6_K are stored as Q4_0 (not
-// Q8_0) so the bandwidth-bound lm-head matvec moves less data per token.
+// Some weight types are stored in a different format than their logical ggml
+// type; the NPU kernels only see the storage type.
 static inline enum ggml_type ggml_hexagon_weight_dsp_type(enum ggml_type type) {
+    // BF16 is stored as F16 bytes (htp_repack_tensor_tiled's bf16->f16 pass), so
+    // the NPU sees F16. Every other type keeps its native tiled format now that
+    // we share htp-repack.cpp (no lossy K->Q4_0 conversions).
     if (type == GGML_TYPE_BF16) return GGML_TYPE_F16;
-    if (type == GGML_TYPE_Q4_K) return GGML_TYPE_Q4_0;
-    if (type == GGML_TYPE_Q5_K) return GGML_TYPE_Q4_0;
-    if (type == GGML_TYPE_Q6_K) return GGML_TYPE_Q4_0;
-    if (type == GGML_TYPE_Q3_K) return GGML_TYPE_Q3_K;  // native Q3_K tile
-    if (type == GGML_TYPE_Q2_K) return GGML_TYPE_Q2_K;  // native Q2_K tile
     return type;
 }
 
@@ -1524,7 +1532,22 @@ static inline bool ggml_hexagon_is_hmx_weight_type(enum ggml_type type) {
 // require set_tensor/get_tensor to repack/unrepack across the boundary.
 static bool ggml_backend_buffer_is_hexagon_repack(const struct ggml_backend_buffer * b) {
     auto * ctx = (ggml_hexagon_session *)b->buft->context;
-    return b->buft == &ctx->repack_buffer_type;
+    return opt_rt_repack != 0 && b->buft == &ctx->repack_buffer_type;
+}
+
+// True when this tensor is stored in tile layout: dspqueue's full
+// ggml_hexagon_tensor_can_tile predicate (op emptiness, buffer usage/host
+// checks, shape) plus mempool residency (heap/CPU-fallback copies stay raw).
+// Must mirror ggml_hexagon_graph_repack's selection so both variants tile the
+// SAME tensor set: a half-predicate re-tiles gather tables the CLEAN variant
+// leaves raw and corrupts views over them.
+static bool ggml_hexagon_weight_tiles_in_pool(const ggml_hexagon_session * ctx, const struct ggml_tensor * t) {
+    if (!t || !t->data || !ggml_hexagon_tensor_can_tile(t)) {
+        return false;
+    }
+    const char * dp   = (const char *) t->data;
+    const char * base = (const char *) ctx->rpc_mempool;
+    return dp >= base && dp < base + (ptrdiff_t) ctx->rpc_mempool_len;
 }
 
 // Dump accumulated performance statistics collected during graph_compute_batch
@@ -2499,104 +2522,10 @@ bail:
 // (cp, row) minor inside each tile. Standard GGML row-major layout must be
 // converted before passing to NPU.
 
-static void unpack_q4_0_quants(uint8_t * qs, const block_q4_0 * x) {
-    for (unsigned int i = 0; i < QK4_0 / 2; ++i) {
-        const int x0 = (x->qs[i] & 0x0F);
-        const int x1 = (x->qs[i] >> 4);
-        qs[i + 0]            = x0;
-        qs[i + QK4_0 / 2]   = x1;
-    }
-}
-
-static void unpack_q4_1_quants(uint8_t * qs, const block_q4_1 * x) {
-    for (unsigned int i = 0; i < QK4_1 / 2; ++i) {
-        const int x0 = (x->qs[i] & 0x0F);
-        const int x1 = (x->qs[i] >> 4);
-        qs[i + 0]            = x0;
-        qs[i + QK4_1 / 2]   = x1;
-    }
-}
-
-static void unpack_mxfp4_quants(uint8_t * qs, const block_mxfp4 * x) {
-    for (unsigned int i = 0; i < QK_MXFP4 / 2; ++i) {
-        const int x0 = (x->qs[i] & 0x0F);
-        const int x1 = (x->qs[i] >> 4);
-        qs[i + 0]            = x0;
-        qs[i + QK_MXFP4 / 2] = x1;
-    }
-}
-
-static void pack_mxfp4_quants(block_mxfp4 * x, const uint8_t * qs) {
-    for (unsigned int i = 0; i < QK_MXFP4 / 2; ++i) {
-        x->qs[i] = qs[i] | (qs[i + QK_MXFP4 / 2] << 4);
-    }
-}
-
-static void pack_q4_0_quants(block_q4_0 * x, const uint8_t * qs) {
-    for (unsigned int i = 0; i < QK4_0 / 2; ++i) {
-        x->qs[i] = qs[i] | (qs[i + QK4_0 / 2] << 4);
-    }
-}
-
-static void pack_q4_1_quants(block_q4_1 * x, const uint8_t * qs) {
-    for (unsigned int i = 0; i < QK4_1 / 2; ++i) {
-        x->qs[i] = qs[i] | (qs[i + QK4_1 / 2] << 4);
-    }
-}
-
-static void unpack_q5_0_quants(uint8_t * qs, const block_q5_0 * x) {
-    for (unsigned int i = 0; i < QK5_0 / 2; ++i) {
-        const int x0 = (x->qs[i] & 0x0F);
-        const int x1 = (x->qs[i] >> 4);
-        qs[i + 0]            = x0;
-        qs[i + QK5_0 / 2]   = x1;
-    }
-}
-
-static void pack_q5_0_quants(block_q5_0 * x, const uint8_t * qs) {
-    for (unsigned int i = 0; i < QK5_0 / 2; ++i) {
-        x->qs[i] = qs[i] | (qs[i + QK5_0 / 2] << 4);
-    }
-}
-
-static void unpack_q5_1_quants(uint8_t * qs, const block_q5_1 * x) {
-    for (unsigned int i = 0; i < QK5_1 / 2; ++i) {
-        const int x0 = (x->qs[i] & 0x0F);
-        const int x1 = (x->qs[i] >> 4);
-        qs[i + 0]            = x0;
-        qs[i + QK5_1 / 2]   = x1;
-    }
-}
-
-static void pack_q5_1_quants(block_q5_1 * x, const uint8_t * qs) {
-    for (unsigned int i = 0; i < QK5_1 / 2; ++i) {
-        x->qs[i] = qs[i] | (qs[i + QK5_1 / 2] << 4);
-    }
-}
-
-// 5th-bit plane of one row (qh bit k = quant k), same bit layout as the Q5_K plane
-static void pack_q5_plane(uint8_t * plane, int row, uint32_t qh) {
-    for (int c = 0; c < 4; c++) {
-        uint32_t v = 0;
-        for (int i = 0; i < 4; i++) {
-            v |= ((qh >> (8 * i + 2 * c)) & 3) << (2 * i);
-        }
-        plane[c * 32 + row] = (uint8_t) v;
-    }
-}
-
-static uint32_t unpack_q5_plane(const uint8_t * plane, int row) {
-    uint32_t qh = 0;
-    for (int c = 0; c < 4; c++) {
-        const uint32_t v = plane[c * 32 + row];
-        for (int i = 0; i < 4; i++) {
-            qh |= ((v >> (2 * i)) & 3) << (8 * i + 2 * c);
-        }
-    }
-    return qh;
-}
-
 static size_t ggml_hexagon_repacked_size(enum ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
+    // non-quantized tiled weights are lowered to F16 by htp_repack_tensor_tiled;
+    // F32 has no tile geometry of its own (htp_tensor_get_tile_size(F32) == 0)
+    if (type == GGML_TYPE_F32) type = GGML_TYPE_F16;
     const int dsp_type = (int)ggml_hexagon_weight_dsp_type(type);
     const uint32_t tile_size = htp_tensor_get_tile_size(dsp_type);
     if (tile_size == 0) return 0;
@@ -2605,1728 +2534,6 @@ static size_t ggml_hexagon_repacked_size(enum ggml_type type, int64_t ne0, int64
     const uint32_t ne0_p = hex_round_up((uint32_t)ne0, tile_k);
     const uint32_t ne1_p = hex_round_up((uint32_t)ne1, 32);
     return (size_t)(ne0_p / tile_k) * (ne1_p / 32) * tile_size * ne2 * ne3;
-}
-
-static void repack_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const block_q4_0 * src_matrix = (const block_q4_0 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    const size_t slice_size = (size_t)ne1 * ggml_row_size(t->type, ne0);
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const block_q4_0 * src_slice = src_matrix + (slice_idx - start_slice) * (ne1 * (ne0 / 32));
-        uint8_t * matrix_dst = (uint8_t *) t->data + slice_idx * matrix_size;
-
-        for (int ct = 0; ct < n_col_tiles; ct++) {
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                uint8_t * tile_dst = matrix_dst + (ct * n_k_tiles + kt) * tile_size;
-
-                uint8_t tile_quants[32][32];
-                for (int row = 0; row < 32; row++) {
-                    int64_t r = ct * 32 + row;
-                    if (r < ne1 && kt < ne0 / 32) {
-                        unpack_q4_0_quants(tile_quants[row], &src_slice[r * (ne0 / 32) + kt]);
-                    } else {
-                        memset(tile_quants[row], 8, 32);
-                    }
-                }
-
-                for (int cp = 0; cp < 16; cp++) {
-                    for (int row = 0; row < 32; row++) {
-                        tile_dst[cp * 32 + row] = (tile_quants[row][2 * cp + 1] << 4) | tile_quants[row][2 * cp];
-                    }
-                }
-
-                ggml_half * scale_dst = (ggml_half *)(tile_dst + 512);
-                for (int row = 0; row < 32; row++) {
-                    int64_t r = ct * 32 + row;
-                    scale_dst[row] = (r < ne1 && kt < ne0 / 32) ? src_slice[r * (ne0 / 32) + kt].d : 0;
-                }
-            }
-        }
-    }
-}
-
-static void repack_q4_1_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const block_q4_1 * src_matrix = (const block_q4_1 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_1;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    const size_t slice_size = (size_t)ne1 * ggml_row_size(t->type, ne0);
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const block_q4_1 * src_slice = src_matrix + (slice_idx - start_slice) * (ne1 * (ne0 / 32));
-        uint8_t * matrix_dst = (uint8_t *) t->data + slice_idx * matrix_size;
-
-        for (int ct = 0; ct < n_col_tiles; ct++) {
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                uint8_t * tile_dst = matrix_dst + (ct * n_k_tiles + kt) * tile_size;
-
-                uint8_t tile_quants[32][32];
-                for (int row = 0; row < 32; row++) {
-                    int64_t r = ct * 32 + row;
-                    if (r < ne1 && kt < ne0 / 32) {
-                        unpack_q4_1_quants(tile_quants[row], &src_slice[r * (ne0 / 32) + kt]);
-                    } else {
-                        memset(tile_quants[row], 0, 32);
-                    }
-                }
-
-                for (int cp = 0; cp < 16; cp++) {
-                    for (int row = 0; row < 32; row++) {
-                        tile_dst[cp * 32 + row] = (tile_quants[row][2 * cp + 1] << 4) | tile_quants[row][2 * cp];
-                    }
-                }
-
-                ggml_half * scale_dst = (ggml_half *)(tile_dst + 512);
-                for (int row = 0; row < 32; row++) {
-                    int64_t r = ct * 32 + row;
-                    if (r < ne1 && kt < ne0 / 32) {
-                        scale_dst[2 * row + 0] = src_slice[r * (ne0 / 32) + kt].d;
-                        scale_dst[2 * row + 1] = src_slice[r * (ne0 / 32) + kt].m;
-                    } else {
-                        scale_dst[2 * row + 0] = 0;
-                        scale_dst[2 * row + 1] = 0;
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Q5_0 tile: 512 B nibbles + 128 B qh plane + 32 x FP16 d
-static void repack_q5_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const block_q5_0 * src_matrix = (const block_q5_0 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q5_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    const size_t slice_size = (size_t)ne1 * ggml_row_size(t->type, ne0);
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const block_q5_0 * src_slice = src_matrix + (slice_idx - start_slice) * (ne1 * (ne0 / 32));
-        uint8_t * matrix_dst = (uint8_t *) t->data + slice_idx * matrix_size;
-
-        for (int ct = 0; ct < n_col_tiles; ct++) {
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                uint8_t * tile_dst   = matrix_dst + (ct * n_k_tiles + kt) * tile_size;
-                uint8_t * plane_dst  = tile_dst + 512;
-                ggml_half * scale_dst = (ggml_half *)(tile_dst + 640);
-
-                uint8_t tile_quants[32][32];
-                for (int row = 0; row < 32; row++) {
-                    int64_t r = ct * 32 + row;
-                    if (r < ne1 && kt < ne0 / 32) {
-                        const block_q5_0 & b = src_slice[r * (ne0 / 32) + kt];
-                        unpack_q5_0_quants(tile_quants[row], &b);
-                        uint32_t qh;
-                        memcpy(&qh, b.qh, sizeof(qh));
-                        pack_q5_plane(plane_dst, row, ~qh);
-                        scale_dst[row] = b.d;
-                    } else {
-                        memset(tile_quants[row], 0, 32);
-                        pack_q5_plane(plane_dst, row, 0);
-                        scale_dst[row] = 0;
-                    }
-                }
-
-                for (int cp = 0; cp < 16; cp++) {
-                    for (int row = 0; row < 32; row++) {
-                        tile_dst[cp * 32 + row] = (tile_quants[row][2 * cp + 1] << 4) | tile_quants[row][2 * cp];
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Q5_1 uses the Q5_K tile layout: 512 B nibbles + 32 x (FP16 d, FP16 m) + 128 B qh plane
-static void repack_q5_1_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const block_q5_1 * src_matrix = (const block_q5_1 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q5_1;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    const size_t slice_size = (size_t)ne1 * ggml_row_size(t->type, ne0);
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const block_q5_1 * src_slice = src_matrix + (slice_idx - start_slice) * (ne1 * (ne0 / 32));
-        uint8_t * matrix_dst = (uint8_t *) t->data + slice_idx * matrix_size;
-
-        for (int ct = 0; ct < n_col_tiles; ct++) {
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                uint8_t * tile_dst   = matrix_dst + (ct * n_k_tiles + kt) * tile_size;
-                ggml_half * scale_dst = (ggml_half *)(tile_dst + 512);
-                uint8_t * plane_dst  = tile_dst + 640;
-
-                uint8_t tile_quants[32][32];
-                for (int row = 0; row < 32; row++) {
-                    int64_t r = ct * 32 + row;
-                    if (r < ne1 && kt < ne0 / 32) {
-                        const block_q5_1 & b = src_slice[r * (ne0 / 32) + kt];
-                        unpack_q5_1_quants(tile_quants[row], &b);
-                        uint32_t qh;
-                        memcpy(&qh, b.qh, sizeof(qh));
-                        pack_q5_plane(plane_dst, row, qh);
-                        scale_dst[2 * row + 0] = b.d;
-                        scale_dst[2 * row + 1] = b.m;
-                    } else {
-                        memset(tile_quants[row], 0, 32);
-                        pack_q5_plane(plane_dst, row, 0);
-                        scale_dst[2 * row + 0] = 0;
-                        scale_dst[2 * row + 1] = 0;
-                    }
-                }
-
-                for (int cp = 0; cp < 16; cp++) {
-                    for (int row = 0; row < 32; row++) {
-                        tile_dst[cp * 32 + row] = (tile_quants[row][2 * cp + 1] << 4) | tile_quants[row][2 * cp];
-                    }
-                }
-            }
-        }
-    }
-}
-
-static void repack_q8_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const block_q8_0 * src_matrix = (const block_q8_0 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q8_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    const size_t slice_size = (size_t)ne1 * ggml_row_size(t->type, ne0);
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const block_q8_0 * src_slice = src_matrix + (slice_idx - start_slice) * (ne1 * (ne0 / 32));
-        uint8_t * matrix_dst = (uint8_t *) t->data + slice_idx * matrix_size;
-
-        for (int ct = 0; ct < n_col_tiles; ct++) {
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                uint8_t * tile_dst = matrix_dst + (ct * n_k_tiles + kt) * tile_size;
-
-                for (int cp = 0; cp < 16; cp++) {
-                    int col0 = cp * 2;
-                    int col1 = col0 + 1;
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        const block_q8_0 * b = (r < ne1 && kt < ne0 / 32) ? &src_slice[r * (ne0 / 32) + kt] : NULL;
-                        tile_dst[cp * 64 + 2 * row + 0] = b ? b->qs[col0] : 0;
-                        tile_dst[cp * 64 + 2 * row + 1] = b ? b->qs[col1] : 0;
-                    }
-                }
-
-                ggml_half * scale_dst = (ggml_half *)(tile_dst + 1024);
-                for (int row = 0; row < 32; row++) {
-                    int64_t r = ct * 32 + row;
-                    scale_dst[row] = (r < ne1 && kt < ne0 / 32) ? src_slice[r * (ne0 / 32) + kt].d : 0;
-                }
-            }
-        }
-    }
-}
-
-// Q4_K -> Q4_0 tiled for NPU matmul (lossy conversion, runs once at load).
-static void repack_q4k_as_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const int64_t nb_q4   = ne0 / QK4_0;   // q4_0 blocks per row
-    const int64_t nb_q4k  = ne0 / QK_K;    // q4_K blocks per row
-
-    std::vector<float>      row_f32(ne0);
-    std::vector<block_q4_0> strip_q4(32 * nb_q4);  // canonical q4_0 for one 32-row strip
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const block_q4_K * src_expert = (const block_q4_K *) data + (i3 * ne2 + i2) * (ne1 * nb_q4k);
-            uint8_t * matrix_dst = (uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int ct = 0; ct < n_col_tiles; ct++) {
-                for (int row = 0; row < 32; row++) {
-                    const int64_t r = ct * 32 + row;
-                    if (r < ne1) {
-                        dequantize_row_q4_K(src_expert + r * nb_q4k, row_f32.data(), ne0);
-                        quantize_row_q4_0_ref(row_f32.data(), strip_q4.data() + row * nb_q4, ne0);
-                    } else {
-                        memset(strip_q4.data() + row * nb_q4, 0, nb_q4 * sizeof(block_q4_0));
-                    }
-                }
-
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    uint8_t * tile_dst = matrix_dst + (ct * n_k_tiles + kt) * tile_size;
-
-                    uint8_t tile_quants[32][32];
-                    for (int row = 0; row < 32; row++) {
-                        if (kt < nb_q4) {
-                            unpack_q4_0_quants(tile_quants[row], &strip_q4[row * nb_q4 + kt]);
-                        } else {
-                            memset(tile_quants[row], 8, 32);
-                        }
-                    }
-
-                    for (int cp = 0; cp < 16; cp++) {
-                        for (int row = 0; row < 32; row++) {
-                            tile_dst[cp * 32 + row] = (tile_quants[row][2 * cp + 1] << 4) | tile_quants[row][2 * cp];
-                        }
-                    }
-
-                    ggml_half * scale_dst = (ggml_half *)(tile_dst + 512);
-                    for (int row = 0; row < 32; row++) {
-                        scale_dst[row] = (kt < nb_q4) ? strip_q4[row * nb_q4 + kt].d : 0;
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// Q6_K weights are converted to Q4_0 (dequant Q6_K -> f32 -> requant Q4_0)
-// and stored in the Q4_0 tiled layout, so the NPU reuses the Q4_0 matmul
-// kernels. Same approach as Q4_K conversion above.
-static void repack_q6k_as_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const int64_t nb_q4   = ne0 / QK4_0;   // q4_0 blocks per row
-    const int64_t nb_q6k  = ne0 / QK_K;    // q6_K blocks per row
-
-    std::vector<float>      row_f32(ne0);
-    std::vector<block_q4_0> strip_q4(32 * nb_q4);
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const block_q6_K * src_expert = (const block_q6_K *) data + (i3 * ne2 + i2) * (ne1 * nb_q6k);
-            uint8_t * matrix_dst = (uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int ct = 0; ct < n_col_tiles; ct++) {
-                for (int row = 0; row < 32; row++) {
-                    const int64_t r = ct * 32 + row;
-                    if (r < ne1) {
-                        dequantize_row_q6_K(src_expert + r * nb_q6k, row_f32.data(), ne0);
-                        quantize_row_q4_0_ref(row_f32.data(), strip_q4.data() + row * nb_q4, ne0);
-                    } else {
-                        memset(strip_q4.data() + row * nb_q4, 0, nb_q4 * sizeof(block_q4_0));
-                    }
-                }
-
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    uint8_t * tile_dst = matrix_dst + (ct * n_k_tiles + kt) * tile_size;
-
-                    uint8_t tile_quants[32][32];
-                    for (int row = 0; row < 32; row++) {
-                        if (kt < nb_q4) {
-                            unpack_q4_0_quants(tile_quants[row], &strip_q4[row * nb_q4 + kt]);
-                        } else {
-                            memset(tile_quants[row], 8, 32);
-                        }
-                    }
-
-                    for (int cp = 0; cp < 16; cp++) {
-                        for (int row = 0; row < 32; row++) {
-                            tile_dst[cp * 32 + row] = (tile_quants[row][2 * cp + 1] << 4) | tile_quants[row][2 * cp];
-                        }
-                    }
-
-                    ggml_half * scale_dst = (ggml_half *)(tile_dst + 512);
-                    for (int row = 0; row < 32; row++) {
-                        scale_dst[row] = (kt < nb_q4) ? strip_q4[row * nb_q4 + kt].d : 0;
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// Q5_K weights are converted to Q4_0 (dequant Q5_K -> f32 -> requant Q4_0)
-// and stored in the Q4_0 tiled layout, so the NPU reuses the Q4_0 matmul
-// kernels. Same approach as Q4_K/Q6_K conversion above.
-static void repack_q5k_as_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const int64_t nb_q4   = ne0 / QK4_0;   // q4_0 blocks per row
-    const int64_t nb_q5k  = ne0 / QK_K;    // q5_K blocks per row
-
-    std::vector<float>      row_f32(ne0);
-    std::vector<block_q4_0> strip_q4(32 * nb_q4);
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const block_q5_K * src_expert = (const block_q5_K *) data + (i3 * ne2 + i2) * (ne1 * nb_q5k);
-            uint8_t * matrix_dst = (uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int ct = 0; ct < n_col_tiles; ct++) {
-                for (int row = 0; row < 32; row++) {
-                    const int64_t r = ct * 32 + row;
-                    if (r < ne1) {
-                        dequantize_row_q5_K(src_expert + r * nb_q5k, row_f32.data(), ne0);
-                        quantize_row_q4_0_ref(row_f32.data(), strip_q4.data() + row * nb_q4, ne0);
-                    } else {
-                        memset(strip_q4.data() + row * nb_q4, 0, nb_q4 * sizeof(block_q4_0));
-                    }
-                }
-
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    uint8_t * tile_dst = matrix_dst + (ct * n_k_tiles + kt) * tile_size;
-
-                    uint8_t tile_quants[32][32];
-                    for (int row = 0; row < 32; row++) {
-                        if (kt < nb_q4) {
-                            unpack_q4_0_quants(tile_quants[row], &strip_q4[row * nb_q4 + kt]);
-                        } else {
-                            memset(tile_quants[row], 8, 32);
-                        }
-                    }
-
-                    for (int cp = 0; cp < 16; cp++) {
-                        for (int row = 0; row < 32; row++) {
-                            tile_dst[cp * 32 + row] = (tile_quants[row][2 * cp + 1] << 4) | tile_quants[row][2 * cp];
-                        }
-                    }
-
-                    ggml_half * scale_dst = (ggml_half *)(tile_dst + 512);
-                    for (int row = 0; row < 32; row++) {
-                        scale_dst[row] = (kt < nb_q4) ? strip_q4[row * nb_q4 + kt].d : 0;
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-static void repack_mxfp4_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const block_mxfp4 * src_matrix = (const block_mxfp4 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_MXFP4;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    const size_t slice_size = (size_t)ne1 * ggml_row_size(t->type, ne0);
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const block_mxfp4 * src_slice = src_matrix + (slice_idx - start_slice) * (ne1 * (ne0 / 32));
-        uint8_t * matrix_dst = (uint8_t *) t->data + slice_idx * matrix_size;
-
-        for (int ct = 0; ct < n_col_tiles; ct++) {
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                uint8_t * tile_dst = matrix_dst + (ct * n_k_tiles + kt) * tile_size;
-
-                uint8_t tile_quants[32][32];
-                for (int row = 0; row < 32; row++) {
-                    int64_t r = ct * 32 + row;
-                    if (r < ne1 && kt < ne0 / 32) {
-                        unpack_mxfp4_quants(tile_quants[row], &src_slice[r * (ne0 / 32) + kt]);
-                    } else {
-                        memset(tile_quants[row], 0, 32);
-                    }
-                }
-
-                for (int cp = 0; cp < 16; cp++) {
-                    for (int row = 0; row < 32; row++) {
-                        tile_dst[cp * 32 + row] = (tile_quants[row][2 * cp + 1] << 4) | tile_quants[row][2 * cp];
-                    }
-                }
-
-                uint8_t * scale_dst = tile_dst + 512;
-                for (int row = 0; row < 32; row++) {
-                    int64_t r = ct * 32 + row;
-                    scale_dst[row] = (r < ne1 && kt < ne0 / 32) ? src_slice[r * (ne0 / 32) + kt].e : 0;
-                }
-            }
-        }
-    }
-}
-
-// Inverse repack: convert tiled layout back to canonical GGML layout.
-// Used by get_tensor so CPU backends can read weight data in original format.
-static void repack_tiled_q4_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    block_q4_0 * dst_matrix = (block_q4_0 *) data;
-    int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up((uint32_t)ne0, 32);
-    int64_t ne1_padded = hex_round_up((uint32_t)ne1, 32);
-    int n_col_tiles = ne1_padded / 32;
-    int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_q4_0 * dst_expert = dst_matrix + (i3 * ne2 + i2) * (ne1 * (ne0 / 32));
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int ct = 0; ct < n_col_tiles; ct++) {
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const uint8_t * tile_src = matrix_src + (ct * n_k_tiles + kt) * tile_size;
-
-                    uint8_t tile_quants[32][32];
-                    for (int cp = 0; cp < 16; cp++) {
-                        for (int row = 0; row < 32; row++) {
-                            uint8_t val = tile_src[cp * 32 + row];
-                            tile_quants[row][2 * cp + 0] = val & 0x0F;
-                            tile_quants[row][2 * cp + 1] = val >> 4;
-                        }
-                    }
-
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        if (r < ne1 && kt < ne0 / 32) {
-                            pack_q4_0_quants(&dst_expert[r * (ne0 / 32) + kt], tile_quants[row]);
-                        }
-                    }
-
-                    const ggml_half * scale_src = (const ggml_half *)(tile_src + 512);
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        if (r < ne1 && kt < ne0 / 32) {
-                            dst_expert[r * (ne0 / 32) + kt].d = scale_src[row];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-static void repack_tiled_q4_1(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    block_q4_1 * dst_matrix = (block_q4_1 *) data;
-    int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up((uint32_t)ne0, 32);
-    int64_t ne1_padded = hex_round_up((uint32_t)ne1, 32);
-    int n_col_tiles = ne1_padded / 32;
-    int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_1;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_q4_1 * dst_expert = dst_matrix + (i3 * ne2 + i2) * (ne1 * (ne0 / 32));
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int ct = 0; ct < n_col_tiles; ct++) {
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const uint8_t * tile_src = matrix_src + (ct * n_k_tiles + kt) * tile_size;
-
-                    uint8_t tile_quants[32][32];
-                    for (int cp = 0; cp < 16; cp++) {
-                        for (int row = 0; row < 32; row++) {
-                            uint8_t val = tile_src[cp * 32 + row];
-                            tile_quants[row][2 * cp + 0] = val & 0x0F;
-                            tile_quants[row][2 * cp + 1] = val >> 4;
-                        }
-                    }
-
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        if (r < ne1 && kt < ne0 / 32) {
-                            pack_q4_1_quants(&dst_expert[r * (ne0 / 32) + kt], tile_quants[row]);
-                        }
-                    }
-
-                    const ggml_half * scale_src = (const ggml_half *)(tile_src + 512);
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        if (r < ne1 && kt < ne0 / 32) {
-                            dst_expert[r * (ne0 / 32) + kt].d = scale_src[2 * row + 0];
-                            dst_expert[r * (ne0 / 32) + kt].m = scale_src[2 * row + 1];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// Inverse of repack_q5_0_tiled. Lossless: quants, qh and d are stored verbatim.
-static void repack_tiled_q5_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    block_q5_0 * dst_matrix = (block_q5_0 *) data;
-    int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up((uint32_t)ne0, 32);
-    int64_t ne1_padded = hex_round_up((uint32_t)ne1, 32);
-    int n_col_tiles = ne1_padded / 32;
-    int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q5_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_q5_0 * dst_expert = dst_matrix + (i3 * ne2 + i2) * (ne1 * (ne0 / 32));
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int ct = 0; ct < n_col_tiles; ct++) {
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const uint8_t * tile_src = matrix_src + (ct * n_k_tiles + kt) * tile_size;
-
-                    uint8_t tile_quants[32][32];
-                    for (int cp = 0; cp < 16; cp++) {
-                        for (int row = 0; row < 32; row++) {
-                            uint8_t val = tile_src[cp * 32 + row];
-                            tile_quants[row][2 * cp + 0] = val & 0x0F;
-                            tile_quants[row][2 * cp + 1] = val >> 4;
-                        }
-                    }
-
-                    const uint8_t *   plane_src = tile_src + 512;
-                    const ggml_half * scale_src = (const ggml_half *)(tile_src + 640);
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        if (r < ne1 && kt < ne0 / 32) {
-                            block_q5_0 & b = dst_expert[r * (ne0 / 32) + kt];
-                            pack_q5_0_quants(&b, tile_quants[row]);
-                            const uint32_t qh = ~unpack_q5_plane(plane_src, row);
-                            memcpy(b.qh, &qh, sizeof(qh));
-                            b.d = scale_src[row];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// Inverse of repack_q5_1_tiled. Lossless: quants, qh, d and m are stored verbatim.
-static void repack_tiled_q5_1(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    block_q5_1 * dst_matrix = (block_q5_1 *) data;
-    int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up((uint32_t)ne0, 32);
-    int64_t ne1_padded = hex_round_up((uint32_t)ne1, 32);
-    int n_col_tiles = ne1_padded / 32;
-    int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q5_1;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_q5_1 * dst_expert = dst_matrix + (i3 * ne2 + i2) * (ne1 * (ne0 / 32));
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int ct = 0; ct < n_col_tiles; ct++) {
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const uint8_t * tile_src = matrix_src + (ct * n_k_tiles + kt) * tile_size;
-
-                    uint8_t tile_quants[32][32];
-                    for (int cp = 0; cp < 16; cp++) {
-                        for (int row = 0; row < 32; row++) {
-                            uint8_t val = tile_src[cp * 32 + row];
-                            tile_quants[row][2 * cp + 0] = val & 0x0F;
-                            tile_quants[row][2 * cp + 1] = val >> 4;
-                        }
-                    }
-
-                    const ggml_half * scale_src = (const ggml_half *)(tile_src + 512);
-                    const uint8_t *   plane_src = tile_src + 640;
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        if (r < ne1 && kt < ne0 / 32) {
-                            block_q5_1 & b = dst_expert[r * (ne0 / 32) + kt];
-                            pack_q5_1_quants(&b, tile_quants[row]);
-                            const uint32_t qh = unpack_q5_plane(plane_src, row);
-                            memcpy(b.qh, &qh, sizeof(qh));
-                            b.d = scale_src[2 * row + 0];
-                            b.m = scale_src[2 * row + 1];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// Inverse of repack_q8_0_tiled: convert Q8_0 tiled layout back to
-// canonical Q8_0 blocks. Used by get_tensor for CPU reference comparison.
-static void repack_tiled_q8_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    block_q8_0 * dst_matrix = (block_q8_0 *) data;
-    int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up((uint32_t)ne0, 32);
-    int64_t ne1_padded = hex_round_up((uint32_t)ne1, 32);
-    int n_col_tiles = ne1_padded / 32;
-    int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q8_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_q8_0 * dst_expert = dst_matrix + (i3 * ne2 + i2) * (ne1 * (ne0 / 32));
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int ct = 0; ct < n_col_tiles; ct++) {
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const uint8_t * tile_src = matrix_src + (ct * n_k_tiles + kt) * tile_size;
-
-                    for (int cp = 0; cp < 16; cp++) {
-                        int col0 = cp * 2;
-                        int col1 = col0 + 1;
-                        for (int row = 0; row < 32; row++) {
-                            int64_t r = ct * 32 + row;
-                            if (r < ne1 && kt < ne0 / 32) {
-                                block_q8_0 & b = dst_expert[r * (ne0 / 32) + kt];
-                                b.qs[col0] = tile_src[cp * 64 + 2 * row + 0];
-                                b.qs[col1] = tile_src[cp * 64 + 2 * row + 1];
-                            }
-                        }
-                    }
-
-                    const ggml_half * scale_src = (const ggml_half *)(tile_src + 1024);
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        if (r < ne1 && kt < ne0 / 32) {
-                            dst_expert[r * (ne0 / 32) + kt].d = scale_src[row];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// Inverse of repack_mxfp4_tiled: convert MXFP4 tiled layout back to
-// canonical MXFP4 blocks. Used by get_tensor for CPU reference comparison.
-static void repack_tiled_mxfp4(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    block_mxfp4 * dst_matrix = (block_mxfp4 *) data;
-    int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up((uint32_t)ne0, 32);
-    int64_t ne1_padded = hex_round_up((uint32_t)ne1, 32);
-    int n_col_tiles = ne1_padded / 32;
-    int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_MXFP4;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_mxfp4 * dst_expert = dst_matrix + (i3 * ne2 + i2) * (ne1 * (ne0 / 32));
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int ct = 0; ct < n_col_tiles; ct++) {
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const uint8_t * tile_src = matrix_src + (ct * n_k_tiles + kt) * tile_size;
-
-                    uint8_t tile_quants[32][32];
-                    for (int cp = 0; cp < 16; cp++) {
-                        for (int row = 0; row < 32; row++) {
-                            uint8_t val = tile_src[cp * 32 + row];
-                            tile_quants[row][2 * cp + 0] = val & 0x0F;
-                            tile_quants[row][2 * cp + 1] = val >> 4;
-                        }
-                    }
-
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        if (r < ne1 && kt < ne0 / 32) {
-                            pack_mxfp4_quants(&dst_expert[r * (ne0 / 32) + kt], tile_quants[row]);
-                        }
-                    }
-
-                    const uint8_t * scale_src = tile_src + 512;
-                    for (int row = 0; row < 32; row++) {
-                        int64_t r = ct * 32 + row;
-                        if (r < ne1 && kt < ne0 / 32) {
-                            dst_expert[r * (ne0 / 32) + kt].e = scale_src[row];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED(size);
-}
-
-// BF16 weights are stored as F16 bytes in the repack buffer so the NPU can
-// reuse the F16 matmul kernels. Conversion is exact for values inside the
-// F16 exponent range, which always holds for trained projection weights.
-static void repack_bf16_to_f16(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const int64_t n = ggml_nelements(t);
-    const ggml_bf16_t * src = (const ggml_bf16_t *) data;
-    ggml_fp16_t *       dst = (ggml_fp16_t *) t->data;
-    for (int64_t i = 0; i < n; i++) {
-        dst[i] = ggml_fp32_to_fp16(ggml_bf16_to_fp32(src[i]));
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// Inverse of repack_bf16_to_f16, used by get_tensor for host read-back.
-static void repack_f16_to_bf16(const ggml_tensor * t, void * data, size_t offset, size_t size) {
-    const int64_t n = (int64_t)(size / sizeof(ggml_bf16_t));
-    const ggml_fp16_t * src = (const ggml_fp16_t *) t->data;
-    ggml_bf16_t *       dst = (ggml_bf16_t *) data;
-    for (int64_t i = 0; i < n; i++) {
-        dst[i] = ggml_fp32_to_bf16(ggml_fp16_to_fp32(src[i]));
-    }
-    GGML_UNUSED(offset);
-}
-
-// Inverse of repack_q4k_as_q4_0_tiled, used by get_tensor for host
-// read-back: gather each canonical Q4_0 row from the tiled layout, dequant
-// to f32 and requant to Q4_K. Row-at-a-time to keep scratch small.
-static void repack_tiled_q4_0_to_q4k(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const int64_t nb_q4  = ne0 / QK4_0;
-    const int64_t nb_q4k = ne0 / QK_K;
-
-    std::vector<float>       row_f32(ne0);
-    std::vector<block_q4_0>  row_q4(nb_q4);
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-            block_q4_K * dst_expert = (block_q4_K *) data + (i3 * ne2 + i2) * (ne1 * nb_q4k);
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int)(r / 32);
-                const int row = (int)(r % 32);
-                for (int64_t kt = 0; kt < nb_q4; kt++) {
-                    const uint8_t * tile_src = matrix_src + (ct * n_k_tiles + kt) * tile_size;
-                    uint8_t q[32];
-                    for (int cp = 0; cp < 16; cp++) {
-                        const uint8_t packed = tile_src[cp * 32 + row];
-                        q[2 * cp + 0] = packed & 0x0F;
-                        q[2 * cp + 1] = packed >> 4;
-                    }
-                    for (int i = 0; i < 16; i++) {
-                        row_q4[kt].qs[i] = (uint8_t)(q[i + 16] << 4) | q[i];
-                    }
-                    row_q4[kt].d = ((const ggml_half *)(tile_src + 512))[row];
-                }
-                dequantize_row_q4_0(row_q4.data(), row_f32.data(), ne0);
-                quantize_row_q4_K_ref(row_f32.data(), dst_expert + r * nb_q4k, ne0);
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// Inverse of repack_q5k_as_q4_0_tiled, used by get_tensor for host
-// read-back: gather each canonical Q4_0 row from the tiled layout, dequant
-// to f32 and requant to Q5_K. Row-at-a-time to keep scratch small.
-static void repack_tiled_q4_0_to_q5k(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const int64_t nb_q4  = ne0 / QK4_0;
-    const int64_t nb_q5k = ne0 / QK_K;
-
-    std::vector<float>       row_f32(ne0);
-    std::vector<block_q4_0>  row_q4(nb_q4);
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-            block_q5_K * dst_expert = (block_q5_K *) data + (i3 * ne2 + i2) * (ne1 * nb_q5k);
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int)(r / 32);
-                const int row = (int)(r % 32);
-                for (int64_t kt = 0; kt < nb_q4; kt++) {
-                    const uint8_t * tile_src = matrix_src + (ct * n_k_tiles + kt) * tile_size;
-                    uint8_t q[32];
-                    for (int cp = 0; cp < 16; cp++) {
-                        const uint8_t packed = tile_src[cp * 32 + row];
-                        q[2 * cp + 0] = packed & 0x0F;
-                        q[2 * cp + 1] = packed >> 4;
-                    }
-                    for (int i = 0; i < 16; i++) {
-                        row_q4[kt].qs[i] = (uint8_t)(q[i + 16] << 4) | q[i];
-                    }
-                    row_q4[kt].d = ((const ggml_half *)(tile_src + 512))[row];
-                }
-                dequantize_row_q4_0(row_q4.data(), row_f32.data(), ne0);
-                quantize_row_q5_K_ref(row_f32.data(), dst_expert + r * nb_q5k, ne0);
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// Inverse of repack_q6k_as_q4_0_tiled, used by get_tensor for host
-// read-back: gather each canonical Q4_0 row from the tiled layout, dequant
-// to f32 and requant to Q6_K. Row-at-a-time to keep scratch small.
-static void repack_tiled_q4_0_to_q6k(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = hex_round_up((uint32_t)ne0, 32) / 32;
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q4_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const int64_t nb_q4  = ne0 / QK4_0;
-    const int64_t nb_q6k = ne0 / QK_K;
-
-    std::vector<float>       row_f32(ne0);
-    std::vector<block_q4_0>  row_q4(nb_q4);
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-            block_q6_K * dst_expert = (block_q6_K *) data + (i3 * ne2 + i2) * (ne1 * nb_q6k);
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int)(r / 32);
-                const int row = (int)(r % 32);
-                for (int64_t kt = 0; kt < nb_q4; kt++) {
-                    const uint8_t * tile_src = matrix_src + (ct * n_k_tiles + kt) * tile_size;
-                    uint8_t q[32];
-                    for (int cp = 0; cp < 16; cp++) {
-                        const uint8_t packed = tile_src[cp * 32 + row];
-                        q[2 * cp + 0] = packed & 0x0F;
-                        q[2 * cp + 1] = packed >> 4;
-                    }
-                    for (int i = 0; i < 16; i++) {
-                        row_q4[kt].qs[i] = (uint8_t)(q[i + 16] << 4) | q[i];
-                    }
-                    row_q4[kt].d = ((const ggml_half *)(tile_src + 512))[row];
-                }
-                dequantize_row_q4_0(row_q4.data(), row_f32.data(), ne0);
-                quantize_row_q6_K_ref(row_f32.data(), dst_expert + r * nb_q6k, ne0);
-            }
-        }
-    }
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// low 2 bits (0..3) of element e of a Q2_K or Q3_K block, same bit layout as dequantize_row_q2_K / q3_K
-static inline uint8_t q2_3_K_get_low2(const uint8_t * qs, int e) {
-    const int c = e / 128;
-    const int j = (e % 128) / 32;
-    const int l = e % 32;
-    return (qs[c * 32 + l] >> (2 * j)) & 3;
-}
-
-// hmask bit of element e of a Q3_K block, same bit layout as dequantize_row_q3_K
-static inline bool q3_K_get_hbit(const block_q3_K * b, int e) {
-    const int c = e / 128;
-    const int j = (e % 128) / 32;
-    const int l = e % 32;
-    return (b->hmask[l] >> (c * 4 + j)) & 1;
-}
-
-// signed 6-bit scale j (-32..31) of a Q3_K block, same packing as quantize_row_q3_K_ref
-static inline int q3_K_get_scale(const uint8_t * scales, int j) {
-    const int lo = (j < 8) ? (scales[j] & 0xF) : (scales[j - 8] >> 4);
-    const int hi = (scales[8 + j % 4] >> (2 * (j / 4))) & 3;
-    return (lo | (hi << 4)) - 32;
-}
-
-// read-back: find fp16 d and l[j] in [lmin, lmax] with fp16(d * l[j]) == prod[j] for all j, false if none
-static bool hexagon_recover_k_scales(const ggml_half * prod, int n, int lmin, int lmax, ggml_half * d_out, int * l_out) {
-    int jmax = 0;
-    for (int j = 1; j < n; j++) {
-        if (fabsf(GGML_FP16_TO_FP32(prod[j])) > fabsf(GGML_FP16_TO_FP32(prod[jmax]))) {
-            jmax = j;
-        }
-    }
-    const float pmax = GGML_FP16_TO_FP32(prod[jmax]);
-    if (pmax == 0.0f) {
-        *d_out = GGML_FP32_TO_FP16(0.0f);
-        for (int j = 0; j < n; j++) {
-            l_out[j] = 0;
-        }
-        return true;
-    }
-
-    // the quantizers put the largest scale at or near the range end, so try large |l| first
-    const int lext = (std::max)(-lmin, lmax);
-    for (int a = lext; a >= 1; a--) {
-        for (int sign : { 1, -1 }) {
-            const int lj = sign * a;
-            if (lj < lmin || lj > lmax) {
-                continue;
-            }
-            const ggml_half d0 = GGML_FP32_TO_FP16(pmax / (float) lj);
-            for (int ulp : { 0, -1, 1 }) {
-                ggml_half d = d0;
-                uint16_t bits;
-                memcpy(&bits, &d, sizeof(bits));
-                bits = (uint16_t) (bits + ulp);
-                memcpy(&d, &bits, sizeof(bits));
-
-                const float df = GGML_FP16_TO_FP32(d);
-                if (!std::isfinite(df) || df == 0.0f) {
-                    continue;
-                }
-                bool ok = true;
-                for (int j = 0; j < n && ok; j++) {
-                    const int l = (int) roundf(GGML_FP16_TO_FP32(prod[j]) / df);
-                    const ggml_half p = GGML_FP32_TO_FP16(df * (float) l);
-                    ok = l >= lmin && l <= lmax && memcmp(&p, &prod[j], sizeof(p)) == 0;
-                    l_out[j] = l;
-                }
-                if (ok) {
-                    *d_out = d;
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-// tile layout: see "Tiled Weight Formats" (Q3_K) in docs/backend/snapdragon/developer.md
-static void repack_q3_K_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
-
-    const block_q3_K * src_matrix = (const block_q3_K *) data;
-    int64_t ne0 = t->ne[0];
-    int64_t ne1 = t->ne[1];
-    int64_t ne2 = t->ne[2];
-    int64_t ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up(ne0, 32);
-    int64_t ne1_padded = hex_round_up(ne1, 32);
-
-    GGML_ASSERT(ne0 % QK_K == 0);
-
-    const int n_col_tiles = ne1_padded / 32;
-    const int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size   = HTP_TENSOR_TILE_SIZE_Q3_K;
-    const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
-
-    const int64_t sb_per_row = ne0 / QK_K;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const block_q3_K * src_slice = src_matrix + (i3 * ne2 + i2) * (ne1 * sb_per_row);
-            uint8_t * matrix_dst = (uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            memset(matrix_dst, 0, matrix_size);  // padding rows and the OR-ed bits below need zeroed tiles
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int) (r / 32);
-                const int row = (int) (r % 32);
-                const block_q3_K * src_row = src_slice + r * sb_per_row;
-
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const int kt_local = kt % 8;  // k-tile within the super-block
-                    const block_q3_K * b = &src_row[kt / 8];
-                    const float d = GGML_FP16_TO_FP32(b->d);
-
-                    uint8_t * tile = matrix_dst + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                    uint8_t * lo_pl  = tile;
-                    uint8_t * neg_pl = tile + 256;
-                    ggml_half * sc_pl = (ggml_half *) (tile + 384);
-
-                    for (int lk = 0; lk < 32; lk++) {
-                        const int e   = kt_local * 32 + lk;
-                        const int g   = lk >> 2;
-                        const int pos = row * 4 + (lk & 3);
-                        lo_pl[(g >> 2) * 128 + pos] |= (uint8_t) (q2_3_K_get_low2(b->qs, e) << ((g & 3) * 2));
-                        if (!q3_K_get_hbit(b, e)) {
-                            neg_pl[pos] |= (uint8_t) (1 << g);
-                        }
-                    }
-                    for (int sub = 0; sub < 2; sub++) {
-                        sc_pl[sub * 32 + row] = GGML_FP32_TO_FP16(d * (float) q3_K_get_scale(b->scales, kt_local * 2 + sub));
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
-}
-
-// Reverse of repack_q3_K_tiled. Unpacks quants losslessly and normalizes sub-block scales. Read-back only.
-static void repack_tiled_q3_K(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
-
-    block_q3_K * dst_matrix = (block_q3_K *) data;
-    int64_t ne0 = t->ne[0];
-    int64_t ne1 = t->ne[1];
-    int64_t ne2 = t->ne[2];
-    int64_t ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up(ne0, 32);
-    int64_t ne1_padded = hex_round_up(ne1, 32);
-
-    GGML_ASSERT(ne0 % QK_K == 0);
-
-    const int n_col_tiles = ne1_padded / 32;
-    const int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size   = HTP_TENSOR_TILE_SIZE_Q3_K;
-    const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
-
-    const int64_t sb_per_row = ne0 / QK_K;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_q3_K *    dst_slice  = dst_matrix + (i3 * ne2 + i2) * (ne1 * sb_per_row);
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int) (r / 32);
-                const int row = (int) (r % 32);
-                block_q3_K * dst_row = dst_slice + r * sb_per_row;
-
-                for (int64_t sb = 0; sb < sb_per_row; sb++) {
-                    block_q3_K * b = &dst_row[sb];
-                    memset(b, 0, sizeof(block_q3_K));
-
-                    ggml_half sub_scales[16];
-                    for (int kt_local = 0; kt_local < 8; kt_local++) {
-                        const int kt = sb * 8 + kt_local;
-                        const uint8_t *   tile   = matrix_src + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                        const uint8_t *   lo_pl  = tile;
-                        const uint8_t *   neg_pl = tile + 256;
-                        const ggml_half * sc_pl  = (const ggml_half *) (tile + 384);
-
-                        for (int lk = 0; lk < 32; lk++) {
-                            const int e   = kt_local * 32 + lk;
-                            const int g   = lk >> 2;
-                            const int pos = row * 4 + (lk & 3);
-                            const uint8_t lo = (lo_pl[(g >> 2) * 128 + pos] >> ((g & 3) * 2)) & 3;
-
-                            const int c = e / 128;
-                            const int j = (e % 128) / 32;
-                            const int l = e % 32;
-                            b->qs[c * 32 + l] |= (uint8_t) (lo << (2 * j));
-                            if (!((neg_pl[pos] >> g) & 1)) {
-                                b->hmask[l] |= (uint8_t) (1 << (c * 4 + j));
-                            }
-                        }
-
-                        for (int sub = 0; sub < 2; sub++) {
-                            sub_scales[kt_local * 2 + sub] = sc_pl[sub * 32 + row];
-                        }
-                    }
-
-                    int ls[16];
-                    if (!hexagon_recover_k_scales(sub_scales, 16, -32, 31, &b->d, ls)) {
-                        // no exact match: same scale choice as quantize_row_q3_K_ref
-                        float max_scale = 0.0f;
-                        for (int s = 0; s < 16; s++) {
-                            if (fabsf(GGML_FP16_TO_FP32(sub_scales[s])) > fabsf(max_scale)) {
-                                max_scale = GGML_FP16_TO_FP32(sub_scales[s]);
-                            }
-                        }
-                        b->d = GGML_FP32_TO_FP16(-max_scale / 32.0f);
-                        const float d_actual = GGML_FP16_TO_FP32(b->d);
-                        const float inv_d    = (d_actual != 0.0f) ? (1.0f / d_actual) : 0.0f;
-                        for (int s = 0; s < 16; s++) {
-                            ls[s] = (std::max)(-32, (std::min)(31, (int) roundf(GGML_FP16_TO_FP32(sub_scales[s]) * inv_d)));
-                        }
-                    }
-
-                    for (int s = 0; s < 16; s++) {
-                        const int l = ls[s] + 32;
-                        if (s < 8) {
-                            b->scales[s] = l & 0xF;
-                        } else {
-                            b->scales[s - 8] |= (uint8_t) ((l & 0xF) << 4);
-                        }
-                        b->scales[s % 4 + 8] |= (uint8_t) ((l >> 4) << (2 * (s / 4)));
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
-}
-
-// tile layout: see "Tiled Weight Formats" (Q2_K) in docs/backend/snapdragon/developer.md
-static void repack_q2_K_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
-
-    const block_q2_K * src_matrix = (const block_q2_K *) data;
-    int64_t ne0 = t->ne[0];
-    int64_t ne1 = t->ne[1];
-    int64_t ne2 = t->ne[2];
-    int64_t ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up(ne0, 32);
-    int64_t ne1_padded = hex_round_up(ne1, 32);
-
-    GGML_ASSERT(ne0 % QK_K == 0);
-
-    const int n_col_tiles = ne1_padded / 32;
-    const int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size   = HTP_TENSOR_TILE_SIZE_Q2_K;
-    const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
-
-    const int64_t sb_per_row = ne0 / QK_K;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const block_q2_K * src_slice = src_matrix + (i3 * ne2 + i2) * (ne1 * sb_per_row);
-            uint8_t * matrix_dst = (uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            memset(matrix_dst, 0, matrix_size);  // padding rows and the OR-ed bits below need zeroed tiles
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int) (r / 32);
-                const int row = (int) (r % 32);
-                const block_q2_K * src_row = src_slice + r * sb_per_row;
-
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const int kt_local = kt % 8;  // k-tile within the super-block
-                    const block_q2_K * b = &src_row[kt / 8];
-
-                    uint8_t * tile = matrix_dst + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                    uint8_t * lo_pl   = tile;
-                    uint8_t * sc_pl   = tile + 256;
-                    ggml_half * dd_pl = (ggml_half *) (tile + 320);
-
-                    for (int lk = 0; lk < 32; lk++) {
-                        const int g   = lk >> 2;
-                        const int pos = row * 4 + (lk & 3);
-                        lo_pl[(g >> 2) * 128 + pos] |= (uint8_t) (q2_3_K_get_low2(b->qs, kt_local * 32 + lk) << ((g & 3) * 2));
-                    }
-                    for (int sub = 0; sub < 2; sub++) {
-                        sc_pl[sub * 32 + row] = b->scales[kt_local * 2 + sub];
-                    }
-                    // d / -dmin live once per 8-row band of the tile j of the super-block
-                    if (row / 8 == kt_local % 4) {
-                        dd_pl[row % 8] = kt_local < 4 ? b->d : (ggml_half) (b->dmin ^ 0x8000);
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
-}
-
-// Reverse of repack_q2_K_tiled. Lossless: quants, raw scales and d/dmin are stored verbatim. Read-back only.
-static void repack_tiled_q2_K(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
-
-    block_q2_K * dst_matrix = (block_q2_K *) data;
-    int64_t ne0 = t->ne[0];
-    int64_t ne1 = t->ne[1];
-    int64_t ne2 = t->ne[2];
-    int64_t ne3 = t->ne[3];
-    int64_t ne0_padded = hex_round_up(ne0, 32);
-    int64_t ne1_padded = hex_round_up(ne1, 32);
-
-    GGML_ASSERT(ne0 % QK_K == 0);
-
-    const int n_col_tiles = ne1_padded / 32;
-    const int n_k_tiles   = ne0_padded / 32;
-    const size_t tile_size   = HTP_TENSOR_TILE_SIZE_Q2_K;
-    const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
-
-    const int64_t sb_per_row = ne0 / QK_K;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_q2_K *    dst_slice  = dst_matrix + (i3 * ne2 + i2) * (ne1 * sb_per_row);
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int) (r / 32);
-                const int row = (int) (r % 32);
-                block_q2_K * dst_row = dst_slice + r * sb_per_row;
-
-                for (int64_t sb = 0; sb < sb_per_row; sb++) {
-                    block_q2_K * b = &dst_row[sb];
-                    memset(b, 0, sizeof(block_q2_K));
-
-                    for (int kt_local = 0; kt_local < 8; kt_local++) {
-                        const int kt = sb * 8 + kt_local;
-                        const uint8_t *   tile  = matrix_src + ((size_t) ct * n_k_tiles + kt) * tile_size;
-                        const uint8_t *   lo_pl = tile;
-                        const uint8_t *   sc_pl = tile + 256;
-                        const ggml_half * dd_pl = (const ggml_half *) (tile + 320);
-
-                        for (int lk = 0; lk < 32; lk++) {
-                            const int e   = kt_local * 32 + lk;
-                            const int g   = lk >> 2;
-                            const int pos = row * 4 + (lk & 3);
-                            const uint8_t lo = (lo_pl[(g >> 2) * 128 + pos] >> ((g & 3) * 2)) & 3;
-                            b->qs[(e / 128) * 32 + e % 32] |= (uint8_t) (lo << (2 * ((e % 128) / 32)));
-                        }
-
-                        for (int sub = 0; sub < 2; sub++) {
-                            b->scales[kt_local * 2 + sub] = sc_pl[sub * 32 + row];
-                        }
-                        if (row / 8 == kt_local % 4) {
-                            if (kt_local < 4) {
-                                b->d = dd_pl[row % 8];
-                            } else {
-                                b->dmin = (ggml_half) (dd_pl[row % 8] ^ 0x8000);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
-}
-
-// Q1_0 tile: 32 rows x 128 cols of 1-bit quants. Quants live in 4 quarters
-// (32 cols each) in vrmpy byte order; scales are 32 fp16 d at offset 512.
-static inline void q1_0_tiled_bit_location(int k, int row, int & byte_offset, int & bit) {
-    const int quarter = k / 32;
-    const int kq      = k % 32;
-    byte_offset = quarter * 128 + 4 * row + (kq % 4);
-    bit         = kq / 4;
-}
-
-// --- IQ2_XXS (lossless 264 B tile: 32 rows x 8 B of qs + 4 FP16 d for rows 4*kt_local..4*kt_local+3) ---
-#define IQ2_XXS_QS_PER_KT    4
-#define IQ2_XXS_QS_PL_BYTES  256
-#define IQ2_XXS_D_PER_KT     4
-
-static void repack_iq2_xxs_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
-    GGML_ASSERT(t->ne[0] % QK_K == 0);
-
-    const block_iq2_xxs * src_matrix = (const block_iq2_xxs *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int64_t ne1_padded = hex_round_up((uint32_t)ne1, 32);
-    const int n_col_tiles = (int)(ne1_padded / 32);
-    const int n_k_tiles   = (int)(ne0 / 32);
-    const size_t tile_size   = HTP_TENSOR_TILE_SIZE_IQ2_XXS;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const int64_t sb_per_row = ne0 / QK_K;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const block_iq2_xxs * src_slice = src_matrix + (i3 * ne2 + i2) * (ne1 * sb_per_row);
-            uint8_t * matrix_dst = (uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-            memset(matrix_dst, 0, matrix_size);  // padding rows need zeroed tiles
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int)(r / 32);
-                const int row = (int)(r % 32);
-                const block_iq2_xxs * src_row = src_slice + r * sb_per_row;
-
-                for (int kt = 0; kt < n_k_tiles; kt++) {
-                    const int kt_local = kt % 8;  // k-tile within the super-block
-                    const block_iq2_xxs * b = &src_row[kt / 8];
-
-                    uint8_t * tile    = matrix_dst + ((size_t)ct * n_k_tiles + kt) * tile_size;
-                    ggml_half * dd_pl = (ggml_half *)(tile + IQ2_XXS_QS_PL_BYTES);
-
-                    memcpy(tile + row * sizeof(uint16_t) * IQ2_XXS_QS_PER_KT, &b->qs[kt_local * IQ2_XXS_QS_PER_KT],
-                           sizeof(uint16_t) * IQ2_XXS_QS_PER_KT);
-                    // d / -dmin live once per 4-row band of the tile j of the super-block
-                    if (row / IQ2_XXS_D_PER_KT == kt_local) {
-                        dd_pl[row % IQ2_XXS_D_PER_KT] = b->d;
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
-}
-
-// Reverse of repack_iq2_xxs_tiled. Lossless: qs and d are stored verbatim. Read-back only.
-static void repack_tiled_iq2_xxs(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
-
-    block_iq2_xxs * dst_matrix = (block_iq2_xxs *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int64_t ne1_padded = hex_round_up((uint32_t)ne1, 32);
-    const int n_col_tiles = (int)(ne1_padded / 32);
-    const int n_k_tiles   = (int)(ne0 / 32);
-    const size_t tile_size   = HTP_TENSOR_TILE_SIZE_IQ2_XXS;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const int64_t sb_per_row = ne0 / QK_K;
-
-    GGML_ASSERT(ne0 % QK_K == 0);
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_iq2_xxs *    dst_slice  = dst_matrix + (i3 * ne2 + i2) * (ne1 * sb_per_row);
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int)(r / 32);
-                const int row = (int)(r % 32);
-                block_iq2_xxs * dst_row = dst_slice + r * sb_per_row;
-
-                for (int64_t sb = 0; sb < sb_per_row; sb++) {
-                    block_iq2_xxs * b = &dst_row[sb];
-                    memset(b, 0, sizeof(block_iq2_xxs));
-
-                    for (int kt_local = 0; kt_local < QK_K / 32; kt_local++) {
-                        const uint8_t *   tile  = matrix_src + ((size_t)ct * n_k_tiles + sb * 8 + kt_local) * tile_size;
-                        const ggml_half * dd_pl = (const ggml_half *)(tile + IQ2_XXS_QS_PL_BYTES);
-
-                        memcpy(&b->qs[kt_local * IQ2_XXS_QS_PER_KT], tile + row * sizeof(uint16_t) * IQ2_XXS_QS_PER_KT,
-                               sizeof(uint16_t) * IQ2_XXS_QS_PER_KT);
-                        if (row / IQ2_XXS_D_PER_KT == kt_local) {
-                            b->d = dd_pl[row % IQ2_XXS_D_PER_KT];
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-// --- NVFP4 (576 B tile: Q4_0-style nibble transpose + 2 UE4M3 scales per row, one block-64 = 2 k-tiles) ---
-#define NVFP4_TILE_NIBBLE_BYTES 512
-#define NVFP4_KT_PER_BLOCK      (QK_NVFP4 / 32)
-#define NVFP4_SUB_PER_KT        (32 / QK_NVFP4_SUB)
-
-// element e (0..31) of k-tile kt_half lives in sub-block 2*kt_half + e/16, low nibble if (e%16) < 8
-static inline uint8_t nvfp4_get_nibble(const block_nvfp4 & b, int kt_half, int e) {
-    const int sub = kt_half * NVFP4_SUB_PER_KT + e / QK_NVFP4_SUB;
-    const int j   = e % (QK_NVFP4_SUB / 2);
-    const uint8_t q = b.qs[sub * (QK_NVFP4_SUB / 2) + j];
-    return (e % QK_NVFP4_SUB) < QK_NVFP4_SUB / 2 ? (q & 0x0F) : (q >> 4);
-}
-
-static inline void nvfp4_set_nibble(block_nvfp4 & b, int kt_half, int e, uint8_t v) {
-    const int sub = kt_half * NVFP4_SUB_PER_KT + e / QK_NVFP4_SUB;
-    const int j   = e % (QK_NVFP4_SUB / 2);
-    uint8_t & q   = b.qs[sub * (QK_NVFP4_SUB / 2) + j];
-    q |= (e % QK_NVFP4_SUB) < QK_NVFP4_SUB / 2 ? v : (uint8_t) (v << 4);
-}
-
-static void repack_nvfp4_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
-    GGML_ASSERT(t->ne[0] % QK_NVFP4 == 0);
-
-    const block_nvfp4 * src_matrix = (const block_nvfp4 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int64_t blocks_per_row = ne0 / QK_NVFP4;
-    const int64_t n_k_tiles      = blocks_per_row * NVFP4_KT_PER_BLOCK;
-    const int64_t ne1_padded     = hex_round_up((uint32_t)ne1, 32);
-    const int n_col_tiles        = (int)(ne1_padded / 32);
-    const size_t tile_size       = HTP_TENSOR_TILE_SIZE_NVFP4;
-    const size_t matrix_size     = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            const block_nvfp4 * src_slice = src_matrix + (i3 * ne2 + i2) * (ne1 * blocks_per_row);
-            uint8_t * matrix_dst = (uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-            // padding rows and OR-ed nibbles require zeroed tiles
-            memset(matrix_dst, 0, matrix_size);
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int)(r / 32);
-                const int row = (int)(r % 32);
-                const block_nvfp4 * src_row = src_slice + r * blocks_per_row;
-
-                for (int64_t blk = 0; blk < blocks_per_row; blk++) {
-                    const block_nvfp4 & b = src_row[blk];
-                    for (int h = 0; h < NVFP4_KT_PER_BLOCK; h++) {
-                        uint8_t * tile = matrix_dst + ((size_t)ct * n_k_tiles + blk * NVFP4_KT_PER_BLOCK + h) * tile_size;
-                        for (int e = 0; e < 32; e++) {
-                            tile[(e / 2) * 32 + row] |= (uint8_t)(nvfp4_get_nibble(b, h, e) << (4 * (e & 1)));
-                        }
-                        for (int u = 0; u < NVFP4_SUB_PER_KT; u++) {
-                            tile[NVFP4_TILE_NIBBLE_BYTES + u * 32 + row] = b.d[h * NVFP4_SUB_PER_KT + u];
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
-}
-
-// Reverse of repack_nvfp4_tiled. Lossless: nibbles and UE4M3 scales are stored verbatim. Read-back only.
-static void repack_tiled_nvfp4(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
-    GGML_ASSERT(t->ne[0] % QK_NVFP4 == 0);
-
-    block_nvfp4 * dst_matrix = (block_nvfp4 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int64_t blocks_per_row = ne0 / QK_NVFP4;
-    const int64_t n_k_tiles      = blocks_per_row * NVFP4_KT_PER_BLOCK;
-    const int64_t ne1_padded     = hex_round_up((uint32_t)ne1, 32);
-    const int n_col_tiles        = (int)(ne1_padded / 32);
-    const size_t tile_size       = HTP_TENSOR_TILE_SIZE_NVFP4;
-    const size_t matrix_size     = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            block_nvfp4 *  dst_slice  = dst_matrix + (i3 * ne2 + i2) * (ne1 * blocks_per_row);
-            const uint8_t * matrix_src = (const uint8_t *) t->data + (i3 * ne2 + i2) * matrix_size;
-
-            for (int64_t r = 0; r < ne1; r++) {
-                const int ct  = (int)(r / 32);
-                const int row = (int)(r % 32);
-                block_nvfp4 * dst_row = dst_slice + r * blocks_per_row;
-
-                for (int64_t blk = 0; blk < blocks_per_row; blk++) {
-                    block_nvfp4 & b = dst_row[blk];
-                    memset(&b, 0, sizeof(block_nvfp4));
-
-                    for (int h = 0; h < NVFP4_KT_PER_BLOCK; h++) {
-                        const uint8_t * tile = matrix_src + ((size_t)ct * n_k_tiles + blk * NVFP4_KT_PER_BLOCK + h) * tile_size;
-                        for (int e = 0; e < 32; e++) {
-                            nvfp4_set_nibble(b, h, e, (tile[(e / 2) * 32 + row] >> (4 * (e & 1))) & 0x0F);
-                        }
-                        for (int u = 0; u < NVFP4_SUB_PER_KT; u++) {
-                            b.d[h * NVFP4_SUB_PER_KT + u] = tile[NVFP4_TILE_NIBBLE_BYTES + u * 32 + row];
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
-}
-
-static void repack_q1_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const block_q1_0 * src_matrix = (const block_q1_0 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = (int)(ne0 / QK1_0);
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q1_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    GGML_ASSERT(ne0 % QK1_0 == 0);
-
-    const size_t slice_size = (size_t)ne1 * ggml_row_size(t->type, ne0);
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const block_q1_0 * src_slice = src_matrix + (slice_idx - start_slice) * ne1 * n_k_tiles;
-        uint8_t * matrix_dst = (uint8_t *) t->data + slice_idx * matrix_size;
-        memset(matrix_dst, 0, matrix_size);
-
-        for (int ct = 0; ct < n_col_tiles; ct++) {
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                uint8_t * tile_dst = matrix_dst + ((size_t)ct * n_k_tiles + kt) * tile_size;
-                ggml_half * scale_dst = (ggml_half *)(tile_dst + 512);
-
-                for (int row = 0; row < 32; row++) {
-                    const int64_t r = ct * 32 + row;
-                    if (r >= ne1) {
-                        continue;
-                    }
-                    const block_q1_0 * b = &src_slice[r * n_k_tiles + kt];
-                    scale_dst[row] = b->d;
-                    for (int k = 0; k < QK1_0; k++) {
-                        int byte_offset;
-                        int bit;
-                        q1_0_tiled_bit_location(k, row, byte_offset, bit);
-                        if (b->qs[k / 8] & (1u << (k % 8))) {
-                            tile_dst[byte_offset] |= (uint8_t)(1u << bit);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
-}
-
-static void repack_tiled_q1_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    block_q1_0 * dst_matrix = (block_q1_0 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = (int)(ne0 / QK1_0);
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q1_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const size_t row_size_bytes = ggml_row_size(t->type, ne0);
-    const size_t slice_size = ne1 * row_size_bytes;
-
-    GGML_ASSERT(ne0 % QK1_0 == 0);
-
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const uint8_t * matrix_src = (const uint8_t *) t->data + slice_idx * matrix_size;
-        block_q1_0 * dst_slice = dst_matrix + (slice_idx - start_slice) * ne1 * n_k_tiles;
-
-        for (int ct = 0; ct < n_col_tiles; ct++) {
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                const uint8_t * tile_src = matrix_src + ((size_t)ct * n_k_tiles + kt) * tile_size;
-                const ggml_half * scale_src = (const ggml_half *)(tile_src + 512);
-
-                for (int row = 0; row < 32; row++) {
-                    const int64_t r = ct * 32 + row;
-                    if (r >= ne1) {
-                        continue;
-                    }
-                    block_q1_0 * b = &dst_slice[r * n_k_tiles + kt];
-                    memset(b->qs, 0, sizeof(b->qs));
-                    b->d = scale_src[row];
-                    for (int k = 0; k < QK1_0; k++) {
-                        int byte_offset;
-                        int bit;
-                        q1_0_tiled_bit_location(k, row, byte_offset, bit);
-                        if (tile_src[byte_offset] & (1u << bit)) {
-                            b->qs[k / 8] |= (uint8_t)(1u << (k % 8));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
-}
-
-// Q2_0 tile: 32 rows x 64 cols of 2-bit quants in vrmpy order; scales are 32 fp16 d at offset 512.
-static void repack_q2_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    const block_q2_0 * src_matrix = (const block_q2_0 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = (int)(ne0 / QK2_0);
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q2_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-
-    GGML_ASSERT(ne0 % QK2_0 == 0);
-
-    const size_t slice_size = (size_t)ne1 * ggml_row_size(t->type, ne0);
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const block_q2_0 * src_slice = src_matrix + (slice_idx - start_slice) * ne1 * n_k_tiles;
-        uint8_t * matrix_dst = (uint8_t *) t->data + slice_idx * matrix_size;
-        memset(matrix_dst, 0, matrix_size);
-
-        for (int64_t r = 0; r < ne1; r++) {
-            const int ct  = (int)(r / 32);
-            const int row = (int)(r % 32);
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                const block_q2_0 * b = &src_slice[r * n_k_tiles + kt];
-                uint8_t * tile = matrix_dst + ((size_t)ct * n_k_tiles + kt) * tile_size;
-                for (int group = 0; group < 16; group++) {
-                    for (int byte = 0; byte < 4; byte++) {
-                        const int k = 4 * group + byte;
-                        const uint8_t code = (b->qs[k / 4] >> (2 * (k % 4))) & 3;
-                        tile[(group >> 2) * 128 + 4 * row + byte] |= (uint8_t)(code << (2 * (group & 3)));
-                    }
-                }
-                memcpy(tile + 512 + 2 * row, &b->d, sizeof(b->d));
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
-}
-
-static void repack_tiled_q2_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    block_q2_0 * dst_matrix = (block_q2_0 *) data;
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
-    const int n_col_tiles = hex_round_up((uint32_t)ne1, 32) / 32;
-    const int n_k_tiles   = (int)(ne0 / QK2_0);
-    const size_t tile_size = HTP_TENSOR_TILE_SIZE_Q2_0;
-    const size_t matrix_size = (size_t)n_col_tiles * n_k_tiles * tile_size;
-    const size_t row_size_bytes = ggml_row_size(t->type, ne0);
-    const size_t slice_size = ne1 * row_size_bytes;
-
-    GGML_ASSERT(ne0 % QK2_0 == 0);
-
-    int64_t start_slice = (int64_t)(offset / slice_size);
-    int64_t end_slice   = (int64_t)((offset + size + slice_size - 1) / slice_size);
-    if (end_slice > ne2 * ne3) {
-        end_slice = ne2 * ne3;
-    }
-
-    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
-        const uint8_t * matrix_src = (const uint8_t *) t->data + slice_idx * matrix_size;
-        block_q2_0 * dst_slice = dst_matrix + (slice_idx - start_slice) * ne1 * n_k_tiles;
-
-        for (int64_t r = 0; r < ne1; r++) {
-            const int ct  = (int)(r / 32);
-            const int row = (int)(r % 32);
-            for (int kt = 0; kt < n_k_tiles; kt++) {
-                const uint8_t * tile = matrix_src + ((size_t)ct * n_k_tiles + kt) * tile_size;
-                block_q2_0 * b = &dst_slice[r * n_k_tiles + kt];
-                memset(b, 0, sizeof(*b));
-                memcpy(&b->d, tile + 512 + 2 * row, sizeof(b->d));
-                for (int group = 0; group < 16; group++) {
-                    for (int byte = 0; byte < 4; byte++) {
-                        const uint8_t packed = tile[(group >> 2) * 128 + 4 * row + byte];
-                        const uint8_t code = (packed >> (2 * (group & 3))) & 3;
-                        b->qs[group] |= (uint8_t)(code << (2 * byte));
-                    }
-                }
-            }
-        }
-    }
-
-    GGML_UNUSED(size);
 }
 
 // =================================================================================================
@@ -4550,7 +2757,7 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
         }
     }
 
-    if (!is_repack) {
+    if (!is_repack || !ggml_hexagon_weight_tiles_in_pool(ctx, src0)) {
         kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
         return;
     }
@@ -4583,7 +2790,14 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
         );
 
         if (L.total_bytes <= vtcm_budget) {
-            kparams->kernel_type    = HTP_MM_KERNEL_HVX_QUANT_ROW;
+            // Mirror htp-kparams.cpp: small batches use the block-wise HVX path.
+            kparams->kernel_type    = (act_nrows < (int) ctx->n_hvx)
+                ? HTP_MM_KERNEL_HVX_QUANT_BLOCK : HTP_MM_KERNEL_HVX_QUANT_ROW;
+            // hvx_mm_nx_2d_tiled drives weight-tile DMA from tile_size /
+            // aligned_tile_size (tile_row_stride = n_k_tiles_w * tile_size).
+            // Zero here silently reads every tile from the same address.
+            kparams->tile_size      = (int32_t) htp_tensor_get_tile_size(wtype);
+            kparams->aligned_tile_size = (int32_t) htp_tensor_get_tile_padded_size(wtype);
             kparams->act_row_size   = (int32_t) act_row_size;
             kparams->vtcm_bias_size = 0;
             kparams->vtcm_size      = (int32_t) L.total_bytes;
@@ -4601,6 +2815,14 @@ finalize:
     kparams->div_r2       = init_fastdiv_values((uint32_t)(src0->ne[2] > 0 ? ne12 / src0->ne[2] : 1));
     kparams->div_r3       = init_fastdiv_values((uint32_t)(src0->ne[3] > 0 ? ne13 / src0->ne[3] : 1));
     kparams->div_ne12     = init_fastdiv_values((uint32_t) ne12);
+    // K superblocks (1 outside INT HMX) + K-tile count for the kernel's tile-loop fastdivs
+    {
+        const uint32_t hmx_n_groups = 1;
+        const uint32_t n_k_tiles    = (ne10 > 0) ? ((uint32_t) ne10 / 32u) : 1u;
+        kparams->hmx_n_groups       = (int32_t) hmx_n_groups;
+        kparams->div_hmx_n_groups   = init_fastdiv_values(hmx_n_groups);
+        kparams->div_n_k_tiles      = init_fastdiv_values(n_k_tiles > 0 ? n_k_tiles : 1u);
+    }
 }
 
 static void ggml_hexagon_precompute_fused_qkv_params(
@@ -4648,20 +2870,18 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
 ) {
     const int n_hvx = (int) ctx->n_hvx;
     const int ne10      = src1->ne[0];
-    // Force the pipelined path for plain MUL_MAT (MUL_MAT_ID keeps the
-    // non-pipelined setting, matching upstream): the synchronous (m<=32)
-    // branch yields corrupted, non-deterministic output in this integration
-    // (observed with ubatch<=32 for Qwen3.5-2B-Q4_0.gguf)
-    // Qualcomm uses the following logic to decide whether to enable HMX pipeline:
-    // const bool pipeline = is_matmul_id ? false : htp_mm_hmx_pipeline(ne11);
-    const bool pipeline = is_matmul_id ? false : true;
+    // Match upstream's pipeline policy. (This used to be forced on for plain
+    // MUL_MAT to dodge a corrupted synchronous branch with ubatch<=32.)
+    const bool pipeline = is_matmul_id ? false : htp_mm_hmx_pipeline((uint32_t) ne11);
 
     const bool is_batched_val   = is_matmul_id ? false : is_batched;
     const int group_size        = (ne02 > 0 ? ne12 / ne02 : 1);
-    // Flat F16/F32/BF16 store no 32x32 tiles; solver/layout take 0 like dspqueue.
-    const int aligned_tile_size = (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 ||
-                                  wtype == GGML_TYPE_BF16)
-                                ? 0 : (int) htp_tensor_get_tile_padded_size(wtype);
+    // Tiled-ness is a data-state decision (mirrors the solver's will_tile).
+    // F16/F32/BF16 weights repacked into 32x32 F16 tiles must report a nonzero
+    // tile_size: hmx_mm_2d_f32 picks its tiled path via (tile_size > 0).
+    const bool is_tiled_w       = ggml_hexagon_weight_tiles_in_pool(ctx, src0);
+    const int aligned_tile_size = is_tiled_w ? (int) htp_tensor_get_tile_padded_size(wtype) : 0;
+    const size_t res_out_elem_size = ggml_type_size(dst->type);
 
     size_t m_chunk              = 0;
     size_t n_chunk              = 0;
@@ -4671,11 +2891,23 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
 
     GGMLHEXAGON_LOG_DEBUG("ne00 %d, ne01 %d, ne02 %d, ne10 %d, ne11 %d, ne12 %d", src0->ne[0], src0->ne[1], src0->ne[2], src1->ne[0], src1->ne[1], src1->ne[2]);
 
+    // Mirror htp-kparams.cpp: prefer INT-HMX (W8A8) for tiled quantized weights
+    // when opt_mm_select >= 3. The chunk solver must be told which kernel runs
+    // (it changes the m alignment), so it is called with the selected type.
+    const uint32_t min_k          = htp_int_hmx_min_k(wtype);
+    const bool     allow_w8a8     = (opt_mm_select >= 3) &&
+                                    (!dst || ggml_prec_get_acc(dst) != GGML_PREC_F32);
+    const bool     use_int_hmx    = is_tiled_w && htp_is_int_hmx_weight_type(wtype) && allow_w8a8 &&
+                                    ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0;
+    const int      solve_ktype    = use_int_hmx
+        ? (is_batched ? (int) HTP_MM_KERNEL_HMX_W8A8_BATCHED : (int) HTP_MM_KERNEL_HMX_W8A8_2D)
+        : (is_batched ? (int) HTP_MM_KERNEL_HMX_BATCHED     : (int) HTP_MM_KERNEL_HMX_2D);
+
     if (is_batched_val && wtype == GGML_TYPE_F16 && group_size > 1) {
         // Try grouped path first
         if (htp_mm_hmx_solve_batched_params(wtype, ne00_padded, ne01_padded, ne11,
                     group_size, n_hvx, pipeline,
-                    src2_size, vtcm_budget, &m_chunk, &n_chunk,
+                    src2_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk,
                     &act_threads_selected, &vtcm_size)) {
             use_grouped = true;
         }
@@ -4684,9 +2916,9 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     if (!use_grouped) {
         // Fallback to simple 2D path (group_size = 1)
         const int m_id_rows = (int) ((size_t) dst->ne[1] * dst->ne[2]);
-        if (!htp_mm_hmx_solve_2d_params(wtype, ne00_padded, m_id_rows,
+        if (!htp_mm_hmx_solve_2d_params_ex(solve_ktype, wtype, ne00_padded, m_id_rows,
                     ne01_padded, ne11_padded, ne11, n_hvx, pipeline,
-                    is_matmul_id, aligned_tile_size, src2_size, vtcm_budget,
+                    is_matmul_id, aligned_tile_size, src2_size, /*res_in_elem_size=*/0, res_out_elem_size, vtcm_budget,
                     &m_chunk, &n_chunk, &act_threads_selected, &vtcm_size)) {
             return false;
         }
@@ -4698,24 +2930,28 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     kparams->n_chunk            = (int32_t) n_chunk;
     kparams->n_hvx          = n_hvx;
     kparams->n_act_hvx      = act_threads_selected;
-    // F16/F32/BF16 stay flat in the fastrpc mempool (no 32x32 tiling).
-    // hmx_mm_2d_f32 uses is_tiled = (tile_size > 0) and would skip the
-    // flat->tile dequant, leaving raw weights where HMX expects fp16 tiles.
-    kparams->tile_size          = (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 ||
-                                  wtype == GGML_TYPE_BF16)
-                                ? 0 : (int32_t) htp_tensor_get_tile_size(wtype);
+    // tile_size/aligned_tile_size follow the solver (htp_kparams_solve_hmx_mm):
+    // nonzero iff the weight storage is tiled, whatever the logical type is.
+    kparams->tile_size          = is_tiled_w ? (int32_t) htp_tensor_get_tile_size(wtype) : 0;
     kparams->aligned_tile_size  = (int32_t) aligned_tile_size;
-    kparams->act_row_size      = (int32_t) htp_mm_tiled_act_row_size(wtype, (uint32_t) ne10);
+    // act_row_size is only consumed by the HVX kernels; the HMX solver leaves
+    // it 0 (see htp_kparams_solve_hmx_mm), so mirror that here.
+    kparams->act_row_size      = 0;
     kparams->vtcm_size          = (int32_t) vtcm_size;
     kparams->div_n_act_hvx  = init_fastdiv_values((uint32_t) act_threads_selected);
     kparams->div_ne00_padded    = init_fastdiv_values((uint32_t) ne00_padded);
     kparams->vtcm_bias_size     = (int32_t) src2_size;
+    // K superblocks (INT-HMX splits K into 2048-element groups; FP16 HMX uses 1)
+    // + K-tile count; the kernel's tile loop fastdivs through these.
+    const uint32_t hmx_n_groups = htp_mm_kernel_is_hmx_int(solve_ktype)
+        ? (((uint32_t) ne00_padded + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP)
+        : 1u;
+    const uint32_t n_k_tiles    = std::max(1u, (uint32_t) ne00_padded / 32u);
+    kparams->hmx_n_groups       = (int32_t) hmx_n_groups;
+    kparams->div_hmx_n_groups   = init_fastdiv_values(hmx_n_groups);
+    kparams->div_n_k_tiles      = init_fastdiv_values(n_k_tiles);
 
-    if (is_batched && !is_matmul_id) {
-        kparams->kernel_type = HTP_MM_KERNEL_HMX_BATCHED;
-    } else {
-        kparams->kernel_type = HTP_MM_KERNEL_HMX_2D;
-    }
+    kparams->kernel_type = use_grouped ? (uint8_t) HTP_MM_KERNEL_HMX_BATCHED : (uint8_t) solve_ktype;
     GGMLHEXAGON_LOG_DEBUG("wtype=%d k=%lld n=%lld m=%lld pip=%d mc=%d nc=%d act=%d vtcm=%d nt=%d",
             (int) wtype, (long long) src0->ne[0], (long long) src0->ne[1], (long long) ne11,
             (int) pipeline, kparams->m_chunk, kparams->n_chunk, kparams->n_act_hvx,
@@ -4743,8 +2979,19 @@ static void ggml_hexagon_precompute_hvx_mm_params(
 ) {
     kparams->n_hmx = 0;
 
-    const bool is_quant     = (wtype != GGML_TYPE_F16 && wtype != GGML_TYPE_F32);
     const int src1_nrows    = ne11 * ne12 * ne13;
+
+    // Mirror htp-kparams.cpp htp_kparams_solve_hvx_mm: tiled weights (incl.
+    // F32/BF16 lowered to F16 tiles by set_tensor) take the QUANT_ROW/BLOCK
+    // kernel types - hvx_mm_init_tiled_vec_dot covers the float tile formats.
+    // HVX_F16_F16/F32_F32 are the flat path for non-repacked float weights;
+    // with the TILED tensor flag they select the *_tiled task functions, which
+    // call vec_dot_32x* (never set for those kernel types).
+    const bool is_tiled_w   = ggml_hexagon_weight_tiles_in_pool(ctx, src0);
+    if (is_tiled_w && (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_BF16)) {
+        wtype = GGML_TYPE_F16;
+    }
+    const bool is_quant     = is_tiled_w || (wtype != GGML_TYPE_F16 && wtype != GGML_TYPE_F32);
 
     if (is_quant) {
         // Quantized HVX
@@ -4886,6 +3133,15 @@ static void ggml_hexagon_precompute_hvx_mm_params(
             kparams->vtcm_size   = (int32_t)(vtcm_budget + 1);
         }
     }
+
+    // K superblocks (1 outside INT HMX) + K-tile count for the kernel's tile-loop fastdivs
+    {
+        const uint32_t hmx_n_groups = 1;
+        const uint32_t n_k_tiles    = (ne10 > 0) ? ((uint32_t) ne10 / 32u) : 1u;
+        kparams->hmx_n_groups       = (int32_t) hmx_n_groups;
+        kparams->div_hmx_n_groups   = init_fastdiv_values(hmx_n_groups);
+        kparams->div_n_k_tiles      = init_fastdiv_values(n_k_tiles > 0 ? n_k_tiles : 1u);
+    }
 }
 
 static void ggml_hexagon_precompute_mm_params(
@@ -4924,9 +3180,23 @@ static void ggml_hexagon_precompute_mm_params(
 
     // weights may be stored in a different format (see set_tensor);
     // select kernels and VTCM layout by the storage type
-    const int wtype         = ggml_hexagon_weight_dsp_type(src0->type);
-    const bool is_repack    = ggml_hexagon_is_repack_type((ggml_type) wtype);
-    const int ne00_padded   = is_repack ? (int) hex_round_up((uint32_t) ne00, htp_tensor_get_tile_k(wtype)) : ne00;
+    int wtype               = ggml_hexagon_weight_dsp_type(src0->type);
+    // F32 weights stored as F16 tiles: pick kernels by the storage type like
+    // htp-kparams.cpp does (is_tiled && (F32||BF16) -> F16).
+    if (wtype == GGML_TYPE_F32 && ggml_hexagon_weight_tiles_in_pool(ctx, src0)) {
+        wtype = GGML_TYPE_F16;
+    }
+    // Raw quantized weights (views over tables, heap mirrors) are not in the
+    // tile layout the kernels expect; mirror htp-kparams.cpp which leaves them
+    // UNSUPPORTED so the op falls back to CPU.
+    if (ggml_is_quantized((ggml_type) wtype) && !ggml_hexagon_weight_tiles_in_pool(ctx, src0)) {
+        kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
+        return;
+    }
+    // Tiled storage pads K to the tile K (mirrors htp_kparams_solve_mmnx:
+    // ne00_padded = is_tiled ? round_up(ne00, tile_k(wtype)) : ne00).
+    const bool is_tiled_w   = ggml_hexagon_weight_tiles_in_pool(ctx, src0);
+    const int ne00_padded   = is_tiled_w ? (int) hex_round_up((uint32_t) ne00, htp_tensor_get_tile_k(wtype)) : ne00;
     // VTCM has to hold whole 32-row weight tiles, so size for the rounded-up N
     // even when the tensor itself is ragged. Matches dspqueue ne01_tiled.
     const int ne01_padded   = (int) hex_round_up((uint32_t) ne01, 32);
@@ -5146,6 +3416,18 @@ static bool ggmlhexagon_supported_mul_mat(const struct ggml_tensor * dst,
             return false;
     }
 
+    // Model-load probe: llama-model-loader weight_buft_supported (and
+    // llama-model.cpp buft_supported) attach a temporary zero-size dummy
+    // buffer and call supports_op to pick the weight's buffer type. The
+    // weight has no data yet, so tiling/pool state is unknowable; the probe
+    // only needs the static gates above (and the repack-buft gate) to decide
+    // placement. Dispatch validity is re-checked per graph where data state
+    // is real. Rejecting here would route the weight to the CPU buffer
+    // permanently (and it can never come back).
+    if (src0->data == nullptr) {
+        return true;
+    }
+
     // Precompute kernel params to get the actual VTCM size
     hex_op_desc tmp_op;
     memset(&tmp_op, 0, sizeof(tmp_op));
@@ -5154,6 +3436,14 @@ static bool ggmlhexagon_supported_mul_mat(const struct ggml_tensor * dst,
     ggml_hexagon_precompute_mm_params(ctx, dst->src[0], dst->src[1], dst, tmp_op, is_matmul_id, NULL);
     const struct htp_mm_kernel_params * kparams =
         (const struct htp_mm_kernel_params *)tmp_op.kernel_params;
+
+    // Mirror htp_kparams_solve_mmnx's return-false on UNSUPPORTED: raw
+    // quantized weights (gather tables, views) must fall back to CPU. Accepting
+    // here ships ktype=0 to the NPU where entry.c's build_mm_kernel_params
+    // assumes tiled quantized layout and silently corrupts the result.
+    if (kparams->kernel_type == HTP_MM_KERNEL_UNSUPPORTED) {
+        return false;
+    }
 
     const size_t vtcm_budget = ctx->vtcm_size;
     if ((size_t)kparams->vtcm_size > vtcm_budget) {
@@ -5323,7 +3613,9 @@ static bool hexagon_validate_rope(ggml_hexagon_session * ctx, const ggml_tensor 
         return false;
     }
 
-    if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_I32) {
+    const bool is_f32 = (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    const bool is_f16 = (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16);
+    if ((!is_f32 && !is_f16) || src1->type != GGML_TYPE_I32) {
         return false;
     }
 
@@ -5394,12 +3686,13 @@ static bool hexagon_validate_rope(ggml_hexagon_session * ctx, const ggml_tensor 
         }
     }
 
-    // src0/dst elements within a row must be contiguous (nb[0] == sizeof(float)).
-    // nb[1] may exceed ne[0]*sizeof(float) when the tensor is a strided view of a larger one
-    if (src0->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+    // src0/dst elements within a row must be contiguous (nb[0] == elem_size).
+    // nb[1] may exceed ne[0]*elem_size when the tensor is a strided view of a larger one
+    const size_t elem_size = is_f16 ? sizeof(ggml_fp16_t) : sizeof(float);
+    if (src0->nb[0] != elem_size || dst->nb[0] != elem_size) {
         return false;
     }
-    if (src0->nb[1] < src0->ne[0] * sizeof(float) || dst->nb[1] < dst->ne[0] * sizeof(float)) {
+    if (src0->nb[1] < src0->ne[0] * elem_size || dst->nb[1] < dst->ne[0] * elem_size) {
         return false;
     }
 
@@ -5408,7 +3701,7 @@ static bool hexagon_validate_rope(ggml_hexagon_session * ctx, const ggml_tensor 
     const size_t vtcm_budget = ctx->vtcm_size;
 
     struct htp_rope_vtcm_layout layout;
-    htp_rope_vtcm_layout_build(&layout, src0->ne[0], n_hvx, n_freq_factors);
+    htp_rope_vtcm_layout_build(&layout, src0->ne[0], elem_size, n_hvx, n_freq_factors);
     if (layout.total_bytes > vtcm_budget) {
         return false;
     }
@@ -5423,15 +3716,22 @@ static bool hexagon_validate_soft_max(ggml_hexagon_session * ctx, const ggml_ten
     const ggml_tensor * src2 = op->src[2];
     const ggml_tensor * dst  = op;
 
-    if (src2) {
-        return false;  // FIXME: add support for sinks
+    // match htp_kparams_solve_softmax gates
+    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) ||
+        (dst->type  != GGML_TYPE_F32 && dst->type  != GGML_TYPE_F16)) {
+        return false;
+    }
+    if (src0->ne[2] > 512) {
+        return false;
     }
 
-    if (src0->type != GGML_TYPE_F32) {
-        return false;
-    }
-    if (dst->type != GGML_TYPE_F32) {
-        return false;
+    if (src2) {
+        if (src2->type != GGML_TYPE_F32 ||
+            src2->ne[0] != src0->ne[2] ||
+            src2->ne[1] != 1 || src2->ne[2] != 1 || src2->ne[3] != 1 ||
+            !ggml_is_contiguous(src2)) {
+            return false;
+        }
     }
 
     if (src1) {
@@ -5546,36 +3846,24 @@ static bool hexagon_validate_get_rows(ggml_hexagon_session * ctx, const ggml_ten
     const ggml_tensor * src0_base = src0->view_src ? src0->view_src : src0;
     const bool is_repack_type = ggml_hexagon_is_repack_type(src0->type);
 
-    if (is_repack_type && src0->view_src) {
+    // Match htp_kparams_solve_repeat_get_rows's type acceptance exactly: a
+    // looser validator ships un-filled kparams, a stricter one silently
+    // forfeits the capability (e.g. Q5_K gather tables).
+    if (src0->type != GGML_TYPE_F32  && src0->type != GGML_TYPE_F16  && src0->type != GGML_TYPE_BF16 &&
+        src0->type != GGML_TYPE_I32  && src0->type != GGML_TYPE_Q1_0 && src0->type != GGML_TYPE_Q2_0 &&
+        src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_Q8_0 &&
+        src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K) {
         return false;
     }
 
-    bool is_repacked = false;
-    if (src0_base->buffer && ggml_backend_buffer_is_hexagon_repack(src0_base->buffer)) {
-        is_repacked = true;
-        // fastrpc stores some K-quants as Q4_0 tiled in the repack buffer
-        if (!ggml_hexagon_is_repack_type(src0->type) && src0->type != GGML_TYPE_BF16) {
-            return false;
-        }
-    }
-
-    // View offsets use the raw quantized layout and cannot address a tiled allocation.
-    if (src0->view_src && is_repacked) {
-        return false;
-    }
-
-    if (is_repack_type && src0->buffer && ggml_backend_buffer_get_size(src0->buffer) != 0 && !is_repacked) {
+    // Views cannot address tile-shuffled storage: t->extra flags do not
+    // propagate to views, so the solver would pick the flat kernel over tiled
+    // bytes. Reject unless the view's root is raw (data state, not buffer type).
+    if (src0->view_src && (is_repack_type || ggml_hexagon_tensor_is_tiled(src0_base))) {
         return false;
     }
 
     if (src0->type != dst->type && src0->ne[0] < 32) {
-        return false;
-    }
-
-    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 &&
-        src0->type != GGML_TYPE_Q1_0 && src0->type != GGML_TYPE_Q2_0 &&
-        src0->type != GGML_TYPE_Q4_0 && src0->type != GGML_TYPE_Q4_K &&
-        src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_I32) {
         return false;
     }
 
@@ -6167,6 +4455,12 @@ static bool ggmlhexagon_can_handle_op_through_cdsp(ggml_backend_dev_t dev, const
         return true;
     }
 
+    // scaled quants (fp8/nvfp4 sidecars) are not supported on this backend yet;
+    // mirror ggml-hexagon.cpp device_supports_op so they fall back to CPU.
+    if (ggml_get_src_scale(op_tensor, 0)) {
+        return false;
+    }
+
     if (!ggmlhexagon_op_is_enabled(op_tensor->op)) {
         return false;
     }
@@ -6250,9 +4544,9 @@ struct ggml_backend_hexagon_buffer_context {
     struct ggml_hexagon_session * backend_ctx = nullptr;
 };
 
-// Repack quantized types into tiled (HMX) layout only when the tensor
-// lives in the repack buffer (e.g. weights loaded from GGUF). Tensors
-// in the main buffer (e.g. test-backend-ops allocations) stay in canonical GGML format.
+// set_tensor stores raw bytes; the pre-Phase-2 repack pass in
+// graph_compute_batch tiles the matmul weights and marks them with
+// HTP_TENSOR_TILED (mirrors dspqueue's set_tensor + graph_repack split).
 static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                ggml_tensor * tensor, const void * data,
                                                size_t offset, size_t size) {
@@ -6296,165 +4590,14 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
         }
     }
 
-    if (is_repack) {
-        const char * dp                     = (const char *)tensor->data;
-        const char * base                   = (const char *)hctx->rpc_mempool;
-        const char * end                    = base + (ptrdiff_t)hctx->rpc_mempool_len;
-        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
-
-        switch (tensor->type) {
-            case GGML_TYPE_Q4_0:
-            case GGML_TYPE_IQ4_NL:  // identical block layout to Q4_0
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q4_0_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q4_1:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q4_1_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q5_0:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q5_0_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q5_1:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q5_1_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q8_0: {
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q8_0_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            }
-            case GGML_TYPE_MXFP4:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_mxfp4_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_NVFP4:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_nvfp4_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_IQ2_XXS:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_iq2_xxs_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_BF16:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_bf16_to_f16(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q4_K:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q4k_as_q4_0_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q5_K: {
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q5k_as_q4_0_tiled(tensor, data, offset, size);
-                } else {
-                    // weight lives on heap (model too big for mempool); CPU fallback needs raw Q5_K bytes
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            }
-            case GGML_TYPE_Q6_K:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q6k_as_q4_0_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q3_K:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q3_K_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q2_K:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q2_K_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q1_0:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q1_0_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            case GGML_TYPE_Q2_0:
-                if (dp >= base && dp < end) {
-                    GGMLHEXAGON_LOG_DEBUG("repack");
-                    repack_q2_0_tiled(tensor, data, offset, size);
-                } else {
-                    GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                    memcpy(tensor->data, data, size);
-                }
-                break;
-            default:
-                GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                memcpy((char *)tensor->data + offset, data, size);
-                break;
-        }
+    // Weight layout contract (mirrors dspqueue): set_tensor stores raw bytes;
+    // the pre-Phase-2 repack pass tiles matmul weights and marks them via the
+    // HTP_TENSOR_TILED flag. Views and gather-only tables stay raw with raw
+    // descriptors. A write to an already-repacked tensor re-packs it.
+    if ((ggml_hexagon_tensor_get_flags(tensor) & HTP_TENSOR_TILED) &&
+        offset == 0 && size == ggml_nbytes(tensor)) {
+        GGMLHEXAGON_LOG_DEBUG("repack-update");
+        htp_repack_tensor_tiled(tensor, data, size);
     } else {
         GGMLHEXAGON_LOG_DEBUG("[SET_TENSOR] #%llu name=%s type=%d(%s) ne=[%d,%d,%d,%d] nbytes=%zu is_repack=%d offset=%zu size=%zu\n",
                                (unsigned long long)hctx->set_tensor_call_count, tensor->name, (int)tensor->type, ggml_type_name(tensor->type),
@@ -6489,169 +4632,16 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
                                                const ggml_tensor * tensor,
                                                void * data, size_t offset, size_t size) {
     GGMLHEXAGON_LOG_DEBUG("enter %s", __FUNCTION__);
-    // Un-repack tiled layout back to canonical GGML format only when
-    // the tensor lives in the repack buffer.
-    if (ggml_backend_buffer_is_hexagon_repack(buffer)) {
-        // In CPU-fallback mode (model exceeds mempool) weights are stored raw,
-        // so a plain memcpy is the correct read-back.
-        ggml_hexagon_session * hctx = (ggml_hexagon_session *)buffer->buft->context;
-        const char * dp                     = (const char *)tensor->data;
-        const char * base                   = (const char *)hctx->rpc_mempool;
-        const char * end                    = base + (ptrdiff_t)hctx->rpc_mempool_len;
-        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
-        if (size == ggml_nbytes(tensor)) {
-            switch (tensor->type) {
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_IQ4_NL:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q4_0(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q4_1:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q4_1(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q5_0:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q5_0(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q5_1:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q5_1(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q8_0:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q8_0(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_MXFP4:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_mxfp4(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_NVFP4:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_nvfp4(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_IQ2_XXS:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_iq2_xxs(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_BF16:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_f16_to_bf16(tensor, data, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q4_K:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q4_0_to_q4k(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q5_K:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q4_0_to_q5k(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q6_K:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q4_0_to_q6k(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q3_K:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q3_K(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q2_K:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q2_K(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q1_0:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q1_0(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                case GGML_TYPE_Q2_0:
-                    if (dp >= base && dp < end) {
-                        GGMLHEXAGON_LOG_DEBUG("unpack");
-                        repack_tiled_q2_0(data, tensor, offset, size);
-                    } else {
-                        GGMLHEXAGON_LOG_DEBUG("cpu buffer");
-                        memcpy(data, (const char *)tensor->data + offset, size);
-                    }
-                    return;
-                default:
-                    break;
-            }
-        } else {
-            GGMLHEXAGON_LOG_DEBUG("size %zu, nbytes %zu", size, ggml_nbytes(tensor));
-        }
+    GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+    // Un-repack tiled layout back to canonical GGML format only when the
+    // tensor was repacked (same flag Phase 6 sets).
+    if ((ggml_hexagon_tensor_get_flags(tensor) & HTP_TENSOR_TILED) &&
+        size == ggml_nbytes(tensor)) {
+        // Share upstream's unpack (htp-repack.cpp) so pack/unpack cannot
+        // drift apart; it covers every repack type.
+        GGMLHEXAGON_LOG_DEBUG("unpack");
+        htp_unpack_tensor_tiled(data, tensor, offset, size);
+        return;
     }
     memcpy(data, (const char *)tensor->data + offset, size);
     GGML_UNUSED(buffer);
@@ -6922,6 +4912,18 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q2_K: {
+            size_t repacked = ggml_hexagon_repacked_size(tensor->type, tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]);
+            size_t raw      = ggml_nbytes(tensor);
+            return repacked > raw ? repacked : raw;
+        }
+        case GGML_TYPE_F16:
+        case GGML_TYPE_F32:
+        case GGML_TYPE_BF16: {
+            // matmul weights are lowered to F16 tiles; row padding can exceed
+            // the raw size (e.g. ne1 < 32), so take the max like the quantized case.
+            // ggml_op_is_empty gate: weights only (mirrors dspqueue's get_alloc_size);
+            // activations must keep ggml_nbytes or ggml-backend.cpp:207 asserts.
+            if (!ggml_op_is_empty(tensor->op) || !htp_is_tiled_weight_tensor(tensor)) return ggml_nbytes(tensor);
             size_t repacked = ggml_hexagon_repacked_size(tensor->type, tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]);
             size_t raw      = ggml_nbytes(tensor);
             return repacked > raw ? repacked : raw;
@@ -7368,6 +5370,25 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
 
     t_p1 = t_start; t_start = ggml_time_us(); ctx->cum_p1_us += t_start - t_p1;
 
+    // Mirror dspqueue's ggml_hexagon_graph_repack: repack and flag every
+    // tileable matmul weight BEFORE Phase 2 solves kparams. The shared solvers
+    // key GET_ROWS on htp_tensor_is_tiled(), and the Phase 2 descriptors are
+    // cached - without the flags in place the cached kparams permanently
+    // select the flat kernels over tiled data. Selection is dspqueue's:
+    // compute nodes, MUL_MAT/MUL_MAT_ID src[0], can_tile + in-pool.
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_tensor * n = cgraph->nodes[i];
+        if (ggml_op_is_empty(n->op) || ggml_is_empty(n) || !(n->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
+        if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) continue;
+        ggml_tensor * w = n->src[0];
+        if (!ggml_hexagon_weight_tiles_in_pool(ctx, w)) continue;
+        if (ggml_hexagon_tensor_get_flags(w) & HTP_TENSOR_TILED) continue;
+        std::vector<uint8_t> raw(ggml_nbytes(w));
+        memcpy(raw.data(), w->data, raw.size());
+        htp_repack_tensor_tiled(w, raw.data(), raw.size());
+        ggml_hexagon_tensor_set_flags(w, HTP_TENSOR_TILED);
+    }
+
     // ---- Phase 2: rebuild tensor_src always; build op descriptors on miss ----
     {
         std::unordered_map<ggml_tensor *, int32_t> tensor_index_map;
@@ -7479,6 +5500,23 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                     ctx->n_mul_mat_total_cum++;
                     if (((const struct htp_mm_kernel_params *) op.kernel_params)->n_hmx) {
                         ctx->n_hmx_used_cum++;
+                    }
+                    // Never ship ktype=0: entry.c's build_mm_kernel_params would
+                    // assume tiled quantized layout and corrupt the output. The
+                    // validator (ggmlhexagon_supported_mul_mat) must have routed
+                    // this node to CPU already; reaching here means the two
+                    // disagree and the batch must not run.
+                    if (((const struct htp_mm_kernel_params *) op.kernel_params)->kernel_type ==
+                        HTP_MM_KERNEL_UNSUPPORTED) {
+                        GGMLHEXAGON_LOG_ERROR("mempool-batch: MUL_MAT '%s' UNSUPPORTED at execute time "
+                                              "(validator/execute disagree); aborting batch",
+                                              node->name[0] ? node->name : "?");
+                        std::sort(temp_region_indices.begin(), temp_region_indices.end(), std::greater<size_t>());
+                        for (size_t ri : temp_region_indices) {
+                            ctx->ion_regions.erase(ctx->ion_regions.begin() + ri);
+                        }
+                        ctx->rpc_mempool_usage = saved_mempool_usage;
+                        return GGML_STATUS_FAILED;
                     }
                 } else if (node->op == GGML_OP_FLASH_ATTN_EXT) {
                     // Use the shared solver too so FA kparams track upstream; the
@@ -7679,7 +5717,8 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                     if (op.src_idx[0] >= 0 && op.src_idx[1] >= 0 && op.dst_idx[0] >= 0) {
                         if (op.htp_opcode == HTP_OP_RMS_NORM_MUL_ADD) {
                             htp_kparams_solve_rms_norm_mul_add(ctx,
-                                tensor_src[op.src_idx[0]], tensor_src[op.src_idx[1]], tensor_src[op.dst_idx[0]],
+                                tensor_src[op.src_idx[0]], tensor_src[op.src_idx[1]], tensor_src[op.src_idx[2]],
+                                tensor_src[op.dst_idx[0]],
                                 (struct htp_unary_kernel_params *) op.kernel_params);
                         } else {
                             htp_kparams_solve_rms_norm_mul(ctx,
@@ -7762,7 +5801,8 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                                 if (mempool_overflow) {
                                     GGMLHEXAGON_LOG_ALWAYS("skip QKV fusion: mempool pressure (usage=%zu/%zu)",
                                         (size_t) ctx->rpc_mempool_usage, (size_t) ctx->rpc_mempool_len);
-                                } else if ((size_t)kparams.vtcm_size <= vtcm_budget) {
+                                } else if (kparams.kernel_type != HTP_MM_KERNEL_UNSUPPORTED &&
+                                           (size_t)kparams.vtcm_size <= vtcm_budget) {
                                     int32_t wq_idx  = op.src_idx[0];
                                     int32_t x_idx   = op.src_idx[1];
                                     int32_t q_dst   = op.dst_idx[0];
@@ -7820,7 +5860,8 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                             if (mempool_overflow) {
                                 GGMLHEXAGON_LOG_ALWAYS("skip FFN fusion: mempool pressure (usage=%zu/%zu)",
                                     (size_t) ctx->rpc_mempool_usage, (size_t) ctx->rpc_mempool_len);
-                            } else if ((size_t)kparams.vtcm_size <= vtcm_budget) {
+                            } else if (kparams.kernel_type != HTP_MM_KERNEL_UNSUPPORTED &&
+                                       (size_t)kparams.vtcm_size <= vtcm_budget) {
                                 op.htp_opcode = HTP_OP_MUL_MAT_NX;
                                 // NX layout: src[0..n_weights-1] = weights, src[n_weights] = activation
                                 int32_t wgate_idx = op.src_idx[0];
@@ -8306,53 +6347,26 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
 
     t_p5 = ggml_time_us() - t_prev; t_prev = ggml_time_us();
 
-    // ---- Phase 6: track mempool offsets for repacked quantized weights ----
-    //   weights are already repacked to tile-based layout
-    //   by set_tensor during model loading. Phase 6 only tracks mempool
-    //   offsets for NPU descriptor updates in Phase 8.
+    // ---- Phase 6: track mempool offsets for repacked tiled weights ----
+    // The pre-Phase-2 pass is the one repack site (mirrors dspqueue's
+    // graph_repack): it tiles matmul weights in place and sets HTP_TENSOR_TILED.
+    // Here we only record the pool offset of each flagged tensor so Phase 8 can
+    // build the tiled NPU descriptor. Flag = data state: never tile (or claim
+    // tiled) anything the repack pass skipped, e.g. gather tables in
+    // COMPUTE-usage buffers and raw views over them.
     {
-        // Quantized weights (Q4_0 / Q4_1 / Q8_0 / IQ4_NL / MXFP4 / Q4_K / Q5_K / Q6_K)
-        // are repacked to tile-based (HMX) layout in set_tensor during model loading.
-        // By the time graph_compute_batch runs, every quantized weight's
-        // data at t->data is already in tiled layout, so Phase 6 does
-        // NO repack work here.
-        //
-        // The only thing Phase 6 still needs to do is record the mempool offset
-        // of each pool-resident repacked weight in tiled_pool_offsets so Phase 8
-        // can build the NPU descriptor with the correct data_offset. Only stable
-        // (in-mempool) offsets are cached; see the recording site below. Any
-        // quantized weight that somehow lives outside the repack buft is logged
-        // as a one-shot warning (should not happen with the current model loader).
         for (uint32_t i = 0; i < n_tensors; i++) {
             ggml_tensor * t = tensor_src[i];
             if (!t || !t->data) continue;
-            bool is_quant_weight = is_weight[i] && t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16;
-            if (!is_quant_weight) continue;
-            if (t->type != GGML_TYPE_Q4_0 && t->type != GGML_TYPE_Q4_1 &&
-                t->type != GGML_TYPE_Q5_0 && t->type != GGML_TYPE_Q5_1 &&
-                t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_IQ4_NL &&
-                t->type != GGML_TYPE_Q4_K && t->type != GGML_TYPE_Q5_K && t->type != GGML_TYPE_Q6_K &&
-                t->type != GGML_TYPE_Q3_K && t->type != GGML_TYPE_Q2_K &&
-                t->type != GGML_TYPE_IQ2_XXS && t->type != GGML_TYPE_NVFP4 &&
-                t->type != GGML_TYPE_MXFP4) continue;
-            const int32_t K = t->ne[0];
-            if (K % 32 != 0 || K <= 0) continue;
-
-            if (!t->buffer || !ggml_backend_buffer_is_hexagon_repack(t->buffer)) {
-                if (ctx->warned_non_repack.insert(t->data).second) {
-                    GGMLHEXAGON_LOG_WARN("tiled: weight %s (data=%p) not in repack buft; "
-                                         "assuming set_tensor already repacked it",
-                                         t->name, t->data);
-                }
-            }
+            if ((ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_TILED) == 0) continue;
 
             if (ctx->tiled_pool_offsets.find(t->data) != ctx->tiled_pool_offsets.end()) {
                 continue;  // already recorded on a prior graph_compute call
             }
 
             // Record the offset for Phase 8 - pool-resident weights only.
-            // Heap-mirrored quantized weights are deliberately skipped: their
-            // mirror offset changes per call, so a cached value would point at
+            // Heap-mirrored weights are deliberately skipped: their mirror
+            // offset changes per call, so a cached value would point at
             // unrelated pool data. Phase 8 then leaves such tensors on the
             // generic descriptor path with the fresh mirror offset.
             const char * dp = (const char *)t->data;
@@ -8461,28 +6475,40 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
             }
         }
 
-        // tiled: update descriptor to match tile-based repacked layout
-        // (repack done in set_tensor during model loading via repack buffer type)
-        bool is_quant_weight = is_weight[i] && t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16;
-        if (is_quant_weight) {
+        // tiled: update descriptor to match tile-based repacked layout. The
+        // repack flag is the data state (set by the pre-Phase-2 pass), so the
+        // tiled descriptor follows the flag, never the type. Non-quantized
+        // tiled weights hold F16 tiles (htp_repack_tensor_tiled lowers
+        // F32/BF16 to F16), so the descriptor must report F16 too.
+        if (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_TILED) {
             auto it = ctx->tiled_pool_offsets.find(t->data);
             if (it != ctx->tiled_pool_offsets.end()) {
-                const int dsp_type = (int)ggml_hexagon_weight_dsp_type(t->type);
+                const int dsp_type = ggml_is_quantized(t->type)
+                    ? (int)ggml_hexagon_weight_dsp_type(t->type) : (int)GGML_TYPE_F16;
+                td->type = (int32_t)dsp_type;
                 const int32_t tile_k = (int32_t)htp_tensor_get_tile_k(dsp_type);
                 const int32_t ne0_p = (int32_t)hex_round_up((uint32_t)t->ne[0], (uint32_t)tile_k);
                 const int32_t ne1_p = (int32_t)hex_round_up((uint32_t)t->ne[1], 32);
                 // keep logical ne[] (matches upstream); pad only in the tiled nb[] math
                 td->ne[0] = (int32_t)t->ne[0];
                 td->ne[1] = (int32_t)t->ne[1];
+                if (!ggml_is_quantized(t->type)) {
+                    td->nb[0] = (int32_t)sizeof(ggml_fp16_t);
+                }
                 // nb[1] is used by NPU DMA as weight_stride = weight + nc * nb[1].
                 // Tiles are stored (ne1_p/32) x (ne0_p/tile_k) of tile_size bytes each,
                 // so the byte offset of column nc is (nc/32)*(ne0_p/tile_k)*tile_size.
                 td->nb[1] = (int32_t)((ne0_p / tile_k) * (int32_t)htp_tensor_get_tile_size(dsp_type) / 32);
                 td->nb[2] = td->nb[1] * ne1_p;
                 td->nb[3] = td->nb[2] * (int32_t)t->ne[2];
-                td->data_len = (uint32_t)ggml_hexagon_repacked_size(t->type, t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
+                td->data_len = (uint32_t)ggml_hexagon_repacked_size(
+                    ggml_is_quantized(t->type) ? t->type : GGML_TYPE_F16,
+                    t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
                 td->data_offset = it->second;
-                td->flags = 2;  // weight (skip NPU first-touch invalidation)
+                // 3 = weight + tiled-repacked (incl. F16/F32/BF16 lowered to F16
+                // tiles). entry.c maps 3 -> HTP_TENSOR_WEIGHT|HTP_TENSOR_TILED so
+                // the matmul kernels pick the tiled path (mirrors dspqueue's fl=3).
+                td->flags = 3;
             }
         }
 
@@ -8943,6 +6969,7 @@ static void ggml_backend_hexagon_device_get_props(ggml_backend_dev_t dev,
             /* .buffer_from_host_ptr  = */ false,
             /* .events                = */ false,
             /* .mmap_support          = */ false,
+            /* .fast_async_host_input = */ false,
     };
 }
 
