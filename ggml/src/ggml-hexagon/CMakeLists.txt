@@ -59,6 +59,8 @@ if (GGML_HEXAGON_USE_MEMPOOL)
         ggml-hexagon-fastrpc.cpp
         htp-kparams.cpp
         htp-kparams.h
+        htp-lower.cpp
+        htp-lower.h
         htp-drv.cpp
         htp-drv.h
         libdl.h
@@ -145,6 +147,8 @@ else()
         htp-opnode.h
         htp-fusion.cpp
         htp-fusion.h
+        htp-lower.cpp
+        htp-lower.h
         htp-repack.cpp
         htp-repack.h
         htp-drv.cpp

@@ -141,6 +141,7 @@ int    opt_opqueue     = 8;
 int    opt_optrace     = 0;
 int    opt_oppoll      = 0;
 int    opt_opfusion    = 1;
+int    opt_oplower     = 1;   // lower internal F32 ops to F16 (0: off, 1: on)
 int    opt_rt_repack   = 1;   // runtime repacking: 0 = disabled, 1 = quantized only, 2 = always
 
 // Forward declarations

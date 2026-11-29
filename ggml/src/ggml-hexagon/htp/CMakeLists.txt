@@ -17,8 +17,9 @@ include_directories(
 set(HTP_OPS_SRCS
     work-queue.c
     dma-queue.c
+    dma-proxy.c
     hmx-queue.c
-    htp-dcache.c
+    htp-tensor.c
     matmul-ops.c
     flash-attn-ops.c
     gated-delta-net-ops.c
