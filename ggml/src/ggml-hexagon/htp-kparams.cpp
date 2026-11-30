@@ -1020,7 +1020,7 @@ finalize:
     kparams->div_ne12     = init_fastdiv_values(ne12);
 
     // TEMP DEBUG (kparams-vs-fastrpc diff): remove after the 2026-11-22..29 adapt
-    {
+    if (0) {
         static int s_dump_count = 0;
         if (s_dump_count < 40) {
             s_dump_count++;
