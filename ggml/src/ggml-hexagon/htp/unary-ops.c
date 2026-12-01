@@ -3885,6 +3885,18 @@ static int execute_op_unary(struct htp_ops_context * octx) {
                                 src0_elem_size, dst_elem_size, src1_elem_size, src2_elem_size,
                                 col_tile, kparams->block, broadcast_src1, src1_nrows, kparams->n_hvx);
 
+    // Hard gate: never stage outside the VTCM. kparams->block / n_hvx are sized
+    // for the shape the solver saw; if the descriptor carries a different shape
+    // the layout grows past the VTCM and the write-back DMA silently reads from
+    // outside it (the 2026-12-02 MUL_MAT+SCALE corruption). Fail loudly instead.
+    if (L.total_bytes > octx->ctx->vtcm_size) {
+        FARF(ERROR, "unary-%s : layout %zu exceeds VTCM %zu (row=%zu block=%u n_hvx=%u ne0=%lld)\n",
+             op_type, L.total_bytes, octx->ctx->vtcm_size,
+             src0_data_row_size, (unsigned) kparams->block, (unsigned) kparams->n_hvx,
+             (long long) src0->ne[0]);
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
     FARF(HIGH, "%s: (%ux%ux%ux%u) -> (%ux%ux%ux%u) : src0-vtcm-size %zu src1-vtcm-size %zu dst-vtcm-size %zu\n", op_type,
          src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3], dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
          L.src0_bytes * n_hvx, L.src1_bytes * n_hvx, L.dst_bytes * n_hvx);

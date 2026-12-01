@@ -3623,6 +3623,19 @@ static bool ggml_hexagon_supported_unary(ggml_hexagon_session * ctx, const ggml_
         return false;
     }
 
+    // VTCM-layout fit gate: the solver builds the same layout the DSP will
+    // (htp_collapse_dims included) and fails when it cannot fit the VTCM.
+    // Reject here so the op falls back to CPU; a validator/execute disagreement
+    // would otherwise skip the node at batch-build time and leave its dst
+    // unwritten. This is the CPU-fallback half of the overflow guard - the
+    // in-kernel half is execute_op_unary's L.total_bytes check.
+    {
+        htp_opnode tmp(htp_op_remap(op), op);
+        if (!htp_kparams_solve(ctx, tmp)) {
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -5480,6 +5493,15 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
 
             if (ggmlhexagon_uses_opnode_views(node)) {
                 htp_opnode tmp(htp_op_remap(node), node);
+                // Collapse here, not only inside htp_kparams_solve: the solve
+                // lowers a local copy and only kernel_params come back, so the
+                // descriptors would keep the original shape while the kparams
+                // were solved for the collapsed one. That mismatch inflated the
+                // wide-row unary VTCM layout past the VTCM (n_hvx/block sized
+                // for 16 KB rows applied to 1 MB rows). htp_lower_opnode with a
+                // null scratch keeps the collapsed views in tmp's dummy pool,
+                // which is exactly what get_or_add_dummy_idx packs below.
+                htp_lower_opnode(ctx, tmp);
                 if (!htp_kparams_solve(ctx, tmp)) {
                     return false;
                 }
