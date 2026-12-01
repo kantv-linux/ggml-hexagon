@@ -222,6 +222,13 @@ static inline void htp_unary_solve_layout(
     if (max_block > 0 && vtcm_row_per_hvx > max_block) {
         vtcm_row_per_hvx = max_block;
     }
+    // DIAGNOSTIC: wide rows (e.g. the final-logit softcap, ~1 MB/row) previously
+    // took block=2 and ate 8386560 of 8388608 bytes of VTCM. Cap them at 1 row
+    // per thread so the layout uses ~4 MB, to test whether the corruption is
+    // caused by the op's VTCM footprint rather than its data path.
+    if (src0_data_row_size > 65536 && vtcm_row_per_hvx > 1) {
+        vtcm_row_per_hvx = 1;
+    }
 
     const bool is_rms_norm  = (op == HTP_OP_RMS_NORM || op == HTP_OP_RMS_NORM_MUL || op == HTP_OP_RMS_NORM_MUL_ADD);
     const bool is_reduction = (op == HTP_OP_NORM || is_rms_norm || op == HTP_OP_L2_NORM || op == HTP_OP_HADAMARD);

@@ -412,7 +412,7 @@ const char * htp_session_name(const struct ggml_hexagon_session * sess) {
     (void) sess;
     return "fastrpc";
 }
-size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * sess) { return sess->vtcm_size; }
+size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * sess) { return htp_vtcm_usable_size(sess->vtcm_size); }
 uint32_t     htp_session_n_hvx(const struct ggml_hexagon_session * sess) { return sess->n_hvx; }
 uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess) { return sess->n_hmx; }
 uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess) { return sess->mdev_count; }
@@ -3578,6 +3578,15 @@ static bool ggml_hexagon_supported_unary(ggml_hexagon_session * ctx, const ggml_
         return false;
     }
     if (!ggml_is_contiguous_rows(src0)) {
+        return false;
+    }
+
+    // DIAGNOSTIC: reject SCALE on wide rows (e.g. the final-logit softcap on
+    // [n_vocab, M], n_vocab > 65536). Those rows exceed the unary VTCM row
+    // budget and fall through to the col_tile/tiled path, the prime suspect for
+    // the MUL_MAT+SCALE corruption. Narrow-row SCALE sites stay on the NPU.
+    // DISABLED while the tiled-path probe runs (we need the buggy path live).
+    if (0 && op->op == GGML_OP_SCALE && src0->ne[0] > 65536) {
         return false;
     }
 

@@ -3260,8 +3260,6 @@ static void unary_thread_row_block(const htp_thread_t * th, unsigned int nth, un
     dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
                     unary_row_next_task, unary_row_push_in, unary_row_block_compute, unary_row_push_out);
 }
-
-// 2a. RMS_NORM_MUL row-block task with broadcast src1 buffer.
 static void unary_thread_rms_norm_mul_bc(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     (void) nth;
     const struct htp_unary_context * uctx = (const struct htp_unary_context *) data;
