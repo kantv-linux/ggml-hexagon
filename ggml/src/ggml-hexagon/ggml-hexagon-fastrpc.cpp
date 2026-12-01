@@ -463,6 +463,7 @@ struct hexagon_appcfg_t {
                                 //     bit 1 (0x2): QKV/FFN NX (3x/2x MUL_MAT batched)
                                 //     bit 2 (0x4): MUL_MAT + ADD (bias fusion)
     int fa_select;              // flash attention: 2=HMX->HVX->CPU, 1=HVX->CPU, 0=CPU (default 2)
+    int mm_select;              // matmul: 3=W8A8 HMX->FP16 HMX->HVX->CPU, 2=FP16 HMX->HVX, 1=HVX->CPU, 0=CPU (default 3)
     int li_select;              // lightning indexer: 2=HMX->HVX, 1=HVX, 0=CPU (default 2)
     int gdn_select;             // gated delta net: 1=HVX (default), 2=HMX->HVX (known-broken), 0=CPU
     int ssm_select;             // ssm scan: 2=HMX->HVX (default), 1=HVX, 0=CPU (unsupported)
@@ -510,6 +511,7 @@ struct hexagon_appcfg_t {
     const char * cfgfilename;
     char version[GGMLHEXAGON_TMPBUF_LEN];
     std::string enabled_ops;    // comma-separated list of ops to offload (empty = all supported ops)
+    std::string disabled_ops;   // comma-separated blacklist: ops named here fall back to CPU (empty/none = no blacklist)
 };
 
 // designated initializers are a C++20 extension; suppress to keep readability in C++17 builds
@@ -525,6 +527,7 @@ static struct hexagon_appcfg_t g_hexagon_appcfg = {
         .rpc_mmap_mode          = 0,
         .enable_opfusion        = 1,
         .fa_select              = 2,
+        .mm_select              = 3,
         .li_select              = 2,
         .gdn_select             = 1,
         .ssm_select             = 2,
@@ -539,6 +542,7 @@ static struct hexagon_appcfg_t g_hexagon_appcfg = {
         .cfgfilename            = "ggml-hexagon.cfg",
         .version                = {GGML_HEXAGON_VERSION},
         .enabled_ops            = "all",
+        .disabled_ops           = "none",
 };
 
 static const std::pair<const char *, int> g_htp_power_mode_names[] = {
@@ -805,6 +809,8 @@ static void ggmlhexagon_print_running_timestamp(ggml_hexagon_session * ctx) {
         GGMLHEXAGON_LOG_VERBOSE("enable op_fusion:                 %d (bitmask: 0x1=RMS_NORM_MUL 0x2=QKV_FFN_NX 0x4=MUL_MAT_ADD)", g_hexagon_appcfg.enable_opfusion);
     }
     GGMLHEXAGON_LOG_VERBOSE("enabled_ops:                      %s", g_hexagon_appcfg.enabled_ops.c_str());
+    GGMLHEXAGON_LOG_VERBOSE("disabled_ops:                     %s", g_hexagon_appcfg.disabled_ops.c_str());
+    GGMLHEXAGON_LOG_VERBOSE("mm_select:                        %d", g_hexagon_appcfg.mm_select);
     GGMLHEXAGON_LOG_VERBOSE("running timestamp:%s", timestamp);
 }
 
@@ -815,21 +821,9 @@ static inline bool is_all_token(std::string_view s) {
     return s == "all" || s == "ALL";
 }
 
-// Check if an op is allowed by the enabled_ops config filter.
-// Returns true when:
-//   - enabled_ops is empty or contains "all" or the op name
-static bool ggmlhexagon_op_is_enabled(enum ggml_op op) {
-    if (g_hexagon_appcfg.enabled_ops.empty()) {
-        return true;
-    }
-
-    if (is_all_token(g_hexagon_appcfg.enabled_ops)) {
-        return true;
-    }
-
-    const char * op_name = ggml_op_name(op);
-    // Check if op_name appears as a whole word in the comma-separated list
-    const std::string & list = g_hexagon_appcfg.enabled_ops;
+// True when the comma-separated op list contains op_name as a whole word
+// (case-insensitive). The "all" keyword matches every op.
+static bool op_list_contains(const std::string & list, const char * op_name) {
     size_t pos = 0;
     while (pos < list.size()) {
         size_t end = list.find(',', pos);
@@ -841,11 +835,7 @@ static bool ggmlhexagon_op_is_enabled(enum ggml_op op) {
         if (start != std::string::npos && last != std::string::npos) {
             token = token.substr(start, last - start + 1);
         }
-        // "all" keyword enables all ops
-        if (token.size() == 3 &&
-            tolower((unsigned char)token[0]) == 'a' &&
-            tolower((unsigned char)token[1]) == 'l' &&
-            tolower((unsigned char)token[2]) == 'l') {
+        if (is_all_token(token)) {
             return true;
         }
         // case-insensitive compare
@@ -862,6 +852,28 @@ static bool ggmlhexagon_op_is_enabled(enum ggml_op op) {
         pos = end + 1;
     }
     return false;
+}
+
+// Check if an op may be offloaded to the NPU.
+//   - disabled_ops is a BLACKLIST: any op named there is never offloaded
+//     ("none" disables nothing; no ggml op is named NONE so it never matches).
+//   - enabled_ops is a WHITELIST (legacy): empty or "all" allows everything.
+// The blacklist wins: a disabled op is rejected regardless of enabled_ops.
+static bool ggmlhexagon_op_is_enabled(enum ggml_op op) {
+    const char * op_name = ggml_op_name(op);
+
+    if (!g_hexagon_appcfg.disabled_ops.empty() &&
+        !is_all_token(g_hexagon_appcfg.disabled_ops) &&
+        op_list_contains(g_hexagon_appcfg.disabled_ops, op_name)) {
+        return false;
+    }
+
+    if (g_hexagon_appcfg.enabled_ops.empty() ||
+        is_all_token(g_hexagon_appcfg.enabled_ops)) {
+        return true;
+    }
+
+    return op_list_contains(g_hexagon_appcfg.enabled_ops, op_name);
 }
 
 static void ggmlhexagon_set_runtime_path(const std::string & path) {
@@ -1124,6 +1136,7 @@ static void ggmlhexagon_load_cfg() {
     hexagoncfg_instance.get_intvalue("cdsp", "rpc_mmap_mode", g_hexagon_appcfg.rpc_mmap_mode, 0);
     hexagoncfg_instance.get_intvalue("cdsp", "enable_opfusion", g_hexagon_appcfg.enable_opfusion, 1);
     hexagoncfg_instance.get_intvalue("cdsp", "fa_select", g_hexagon_appcfg.fa_select, 2);
+    hexagoncfg_instance.get_intvalue("cdsp", "mm_select", g_hexagon_appcfg.mm_select, 3);
     hexagoncfg_instance.get_intvalue("cdsp", "li_select", g_hexagon_appcfg.li_select, 2);
     hexagoncfg_instance.get_intvalue("cdsp", "gdn_select", g_hexagon_appcfg.gdn_select, 1);
     hexagoncfg_instance.get_intvalue("cdsp", "ssm_select", g_hexagon_appcfg.ssm_select, 2);
@@ -1134,6 +1147,7 @@ static void ggmlhexagon_load_cfg() {
     hexagoncfg_instance.get_intvalue("cdsp", "enable_graph_cache", g_hexagon_appcfg.enable_graph_cache, 1);
     hexagoncfg_instance.get_floatvalue("cdsp", "mirror_threshold", g_hexagon_appcfg.mirror_threshold, 0.9f);
     hexagoncfg_instance.get_stringvalue("cdsp", "enabled_ops", g_hexagon_appcfg.enabled_ops, "");
+    hexagoncfg_instance.get_stringvalue("cdsp", "disabled_ops", g_hexagon_appcfg.disabled_ops, "none");
     std::string power_mode_str; // HTP DCVS/HMX power profile name, see g_htp_power_mode_names
     hexagoncfg_instance.get_stringvalue("cdsp", "power_mode", power_mode_str, "burst");
     if (!power_mode_str.empty()) {
@@ -1158,10 +1172,11 @@ static void ggmlhexagon_load_cfg() {
     snprintf(g_hexagon_appcfg.version, GGMLHEXAGON_TMPBUF_LEN, "%s", version.c_str());
 
     // Keep the htp-common.h opt_* globals (read by the shared kparams solvers in
-    // htp-kparams.cpp) in sync with the fastrpc app config. fa_select is the only
-    // one with a cfg key today; the rest keep the defaults set at the top of this
-    // file unless a cfg key is added later.
+    // htp-kparams.cpp) in sync with the fastrpc app config. fa_select/mm_select
+    // have cfg keys; the rest keep the defaults set at the top of this file
+    // unless a cfg key is added later.
     opt_fa_select = g_hexagon_appcfg.fa_select;
+    opt_mm_select = g_hexagon_appcfg.mm_select;
 
     {
         const char * str_gdn_select = getenv("GGML_HEXAGON_GDN_SELECT");
@@ -1360,6 +1375,10 @@ static void ggmlhexagon_check_valid_appcfg() {
     if (g_hexagon_appcfg.fa_select < 0 || g_hexagon_appcfg.fa_select > 2) {
         GGMLHEXAGON_LOG_WARN("invalid fa_select %d, reset to 2", g_hexagon_appcfg.fa_select);
         g_hexagon_appcfg.fa_select = 2;
+    }
+    if (g_hexagon_appcfg.mm_select < 0 || g_hexagon_appcfg.mm_select > 3) {
+        GGMLHEXAGON_LOG_WARN("invalid mm_select %d, reset to 3", g_hexagon_appcfg.mm_select);
+        g_hexagon_appcfg.mm_select = 3;
     }
 
     if (g_hexagon_appcfg.mirror_threshold < 0.0f || g_hexagon_appcfg.mirror_threshold > 1.0f) {
