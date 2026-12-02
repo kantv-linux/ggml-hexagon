@@ -205,20 +205,21 @@ struct ggml_hexagon_session {
     struct qcom_socinfo   socinfo;
 
     int n_threads;
+
     // Solver-facing fields read by htp-kparams.cpp / htp-fusion.cpp through the
     // htp_session_* accessors (opaque in htp-common.h). Keep n_hmx and vtcm_size
     // in sync with has_hmx / socinfo at probe time.
-    uint32_t n_hmx = 0;
-    uint32_t n_hvx = 0;        // HVX worker cap, see ggmlhexagon_calc_n_hvx
-    uint32_t hw_n_hvx = 0;     // HVX unit count from DSPRPC_GET_DSP_INFO (0 = unknown)
-    uint64_t vtcm_size = 0;
-    uint32_t mdev_count = 1;   // fastrpc is single-device
-    int dsp_thread_counts = 0;                  // actual worker threads in effect on NPU (max_hw_threads - 2)
-    int dsp_thread_counts_max = 0;              // safe upper bound reported by NPU at init
+    uint32_t n_hmx              = 0;
+    uint32_t n_hvx              = 0;        // HVX worker cap, see ggmlhexagon_calc_n_hvx
+    uint32_t hw_n_hvx           = 0;        // HVX unit count from DSPRPC_GET_DSP_INFO (0 = unknown)
+    uint64_t vtcm_size          = 0;
+    uint32_t mdev_count         = 1;        // fastrpc is single-device
+    int dsp_thread_counts       = 0;        // actual worker threads in effect on NPU (max_hw_threads - 2)
+    int dsp_thread_counts_max   = 0;        // safe upper bound reported by NPU at init
 
     //HTP resource management
-    int physical_idx;           // physical CDSP index (from device config)
-    int virtual_idx;            // virtual session index within physical CDSP
+    int physical_idx;                       // physical CDSP index (from device config)
+    int virtual_idx;                        // virtual session index within physical CDSP
     int domain_id;
     int session_id;
     remote_handle64 ggmlop_handle;
@@ -2534,7 +2535,9 @@ bail:
 // =================================================================================================
 //  section-7: pack & repack helper functions
 // =================================================================================================
-
+// since hexagon-kernel 2.0(aka ggml-hexagon 2.0, github.com/ggml-org/llama.cpp/pull/32582)
+// fastrpc-based ggml-hexagon re-use upstream htp-repack.cpp
+//
 // ---- Tiled repack for HVX-quant MUL_MAT ----
 // HVX-quant kernels (hvx_mm_2d_repacked_*_flat etc.) expect tile-based weight
 // layout: each 32x32 tile is tile_size bytes, organized as (ct, kt) major with
