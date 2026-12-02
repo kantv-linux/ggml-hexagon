@@ -121,7 +121,7 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 Pls refer to [Introducing FastRPC-based ggml-hexagon](https://github.com/kan-linux/ggml-hexagon/discussions/84)
 
 
-## PP & TG Performance Comparison: Qualcomm's dspqueue-based ggml-hexagon vs Our FastRPC/mempool-based ggml-hexagon
+## PP & TG Performance Comparison: FastRPC-based ggml-hexagon vs Qualcomm's dspqueue-based ggml-hexagon
 
 Pls refer to https://github.com/kantv-linux/ggml-hexagon/discussions/83
 
