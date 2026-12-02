@@ -2444,12 +2444,14 @@ AEEResult ggml_htp_execute_batch(remote_handle64 h, uint32_t batch_offset, uint3
             }
         }
 
+#if 0
         // TEMP DEBUG (matmul tensor-view diff): remove after the 2026-11-22..29 adapt
         if (htp_op == HTP_OP_MUL_MAT || htp_op == HTP_OP_MUL_MAT_ID ||
             htp_op == HTP_OP_MUL_MAT_NX || htp_op == HTP_OP_MUL_MAT_ID_NX) {
             octx_dump_matmul("mem", (unsigned) htp_op, octx.kernel_params,
                              octx.src[0], octx.src[1], octx.dst);
         }
+#endif
 
         if (htp_op == HTP_OP_FLASH_ATTN_EXT) {
             const int32_t kp_kernel_type = octx.kernel_params[0];
