@@ -70,6 +70,7 @@ if (GGML_HEXAGON_USE_MEMPOOL)
 
     target_compile_definitions(${HTP_LIB} PRIVATE
         GGML_HEXAGON_USE_MEMPOOL=1
+        HEX_OP_PROF=1
         $<IF:$<BOOL:${HEXAGON_HTP_DEBUG}>,HTP_DEBUG=1,NDEBUG=1>
         $<IF:$<BOOL:${HEXAGON_HTP_DEBUG}>,FARF_HIGH=1,>
     )

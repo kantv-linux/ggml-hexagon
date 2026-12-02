@@ -2312,10 +2312,15 @@ AEEResult ggml_htp_execute_batch(remote_handle64 h, uint32_t batch_offset, uint3
     g_dsp_ctx->nonop_preconvert_us += (uint64_t)(ggml_time_us() - prof_pre_t0);
 #endif
 
-    /* Reset per-batch invalidation tracking: all tensors start as
-     * "needs invalidation" (1). Set to 0 when invalidated; set back
-     * to 1 when written as dst (dirtied). */
-    memset(g_dsp_ctx->batch_tensor_needs_inval, 1, hdr->n_tensors);
+    /* Per-batch invalidation tracking. Only tensors whose bytes can change
+     * outside the DSP op stream start dirty: heap-mirrored (flags & 1, AP
+     * re-uploads every batch) and weights (flags & 2, bit-0 first-touch).
+     * flags == 0 tensors start clean and are re-marked on dst writes. Kernel
+     * data movement is DMA with src/dst_bypass, so op-to-op reads are
+     * DRAM-coherent and need no per-batch re-inval. */
+    for (uint32_t ti = 0; ti < hdr->n_tensors; ti++) {
+        g_dsp_ctx->batch_tensor_needs_inval[ti] = (tens[ti].flags & 0x3u) ? 1u : 0u;
+    }
 
     /* bit 3: record each tensor's last consumer op index so the dst
      * tracker can tell pure intermediates (last_use > producer op)
