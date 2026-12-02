@@ -963,6 +963,12 @@ static const htp_op_func_t g_op_dispatch[HTP_OP_INVALID] = {
     [HTP_OP_ALLREDUCE_ADD]   = op_allreduce,
 };
 
+/* execute_op silently drops the timing of opcodes >= HEX_OP_PROF_BUCKETS, so
+ * an undersized bucket count moves that time into the non-op bucket. */
+#if HEX_OP_PROF
+_Static_assert(HTP_OP_INVALID <= HEX_OP_PROF_BUCKETS, "HEX_OP_PROF_BUCKETS must cover all htp_op_code values");
+#endif
+
 static int execute_op(struct htp_ops_context * octx) {
 #if HEX_OP_PROF
     const uint64_t t0 = ggml_time_us();

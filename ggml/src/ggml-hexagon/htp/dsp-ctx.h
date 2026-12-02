@@ -64,7 +64,10 @@ extern "C" {
 #endif
 
 #ifndef HEX_OP_PROF_BUCKETS
-#define HEX_OP_PROF_BUCKETS             64
+/* Must cover every htp_op_code (HTP_OP_INVALID is the sentinel). execute_op
+ * drops the timing of opcodes >= this, so an undersized bucket count silently
+ * moves that time into the non-op bucket. entry.c static-asserts the bound. */
+#define HEX_OP_PROF_BUCKETS             88
 #endif
 
 #define GGMLHEXAGON_LOGBUF_LEN          4096
