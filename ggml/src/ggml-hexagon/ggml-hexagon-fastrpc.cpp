@@ -5243,6 +5243,26 @@ static void ggml_backend_hexagon_free(ggml_backend_t backend) {
     GGMLHEXAGON_LOG_DEBUG("leave %s", __func__ );
 }
 
+// Repack every tileable matmul weight to tiled layout and flag it. Must run
+// BEFORE any kparams solve: the shared solvers key GET_ROWS on
+// htp_tensor_is_tiled() and the cached kparams permanently select the flat
+// kernels over tiled data without the flags in place. Selection is dspqueue's:
+// compute nodes, MUL_MAT/MUL_MAT_ID src[0], can_tile + in-pool.
+static void ggmlhexagon_repack_graph_weights(ggml_hexagon_session * ctx, const struct ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_tensor * n = cgraph->nodes[i];
+        if (ggml_op_is_empty(n->op) || ggml_is_empty(n) || !(n->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
+        if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) continue;
+        ggml_tensor * w = n->src[0];
+        if (!ggml_hexagon_weight_tiles_in_pool(ctx, w)) continue;
+        if (ggml_hexagon_tensor_get_flags(w) & HTP_TENSOR_TILED) continue;
+        std::vector<uint8_t> raw(ggml_nbytes(w));
+        memcpy(raw.data(), w->data, raw.size());
+        htp_repack_tensor_tiled(w, raw.data(), raw.size());
+        ggml_hexagon_tensor_set_flags(w, HTP_TENSOR_TILED);
+    }
+}
+
 static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status result             = GGML_STATUS_SUCCESS;
     int64_t begin_time                  = ggml_time_us();
@@ -5411,24 +5431,10 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
 
     t_p1 = t_start; t_start = ggml_time_us(); ctx->cum_p1_us += t_start - t_p1;
 
-    // Mirror dspqueue's ggml_hexagon_graph_repack: repack and flag every
-    // tileable matmul weight BEFORE Phase 2 solves kparams. The shared solvers
-    // key GET_ROWS on htp_tensor_is_tiled(), and the Phase 2 descriptors are
-    // cached - without the flags in place the cached kparams permanently
-    // select the flat kernels over tiled data. Selection is dspqueue's:
-    // compute nodes, MUL_MAT/MUL_MAT_ID src[0], can_tile + in-pool.
-    for (int i = 0; i < cgraph->n_nodes; i++) {
-        ggml_tensor * n = cgraph->nodes[i];
-        if (ggml_op_is_empty(n->op) || ggml_is_empty(n) || !(n->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
-        if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID) continue;
-        ggml_tensor * w = n->src[0];
-        if (!ggml_hexagon_weight_tiles_in_pool(ctx, w)) continue;
-        if (ggml_hexagon_tensor_get_flags(w) & HTP_TENSOR_TILED) continue;
-        std::vector<uint8_t> raw(ggml_nbytes(w));
-        memcpy(raw.data(), w->data, raw.size());
-        htp_repack_tensor_tiled(w, raw.data(), raw.size());
-        ggml_hexagon_tensor_set_flags(w, HTP_TENSOR_TILED);
-    }
+    // Fallback repack pass: normally runs at graph_optimize (reserve time) so
+    // the one-time cost stays out of the first prompt-eval window. Still needed
+    // when graph_optimize is disabled or graph_compute runs without a scheduler.
+    ggmlhexagon_repack_graph_weights(ctx, cgraph);
 
     // ---- Phase 2: rebuild tensor_src always; build op descriptors on miss ----
     {
@@ -6814,6 +6820,10 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
 static void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * gf, struct ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(backend);
     GGML_ASSERT(gf);
+
+    // Repack at reserve time (dspqueue's placement) so the one-time
+    // tiled-weight repack is not billed to the first prompt-eval call.
+    ggmlhexagon_repack_graph_weights((ggml_hexagon_session *)backend->context, gf);
 
     const int n = gf->n_nodes;
     if (n < 2) {
