@@ -114,15 +114,16 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - pr_to_upstream_v3
   [https://github.com/kan-linux/ggml-hexagon/tree/pr_to_upstream_v3](https://github.com/ggml-hexagon/ggml-hexagon/tree/pr_to_upstream_v3), candidate PR to upstream llama.cpp.
 
-  Due to tricky issues in the FastRPC/mempool implementation(after merge upstream in 2026-11-29) and notable performance differences compared to Qualcomm’s dspqueue implementation, we will freeze development on the [default branch](https://github.com/kan-linux/ggml-hexagon/tree/self-build-jz) starting 11-30-2026 until we identify the root cause of this subtle race condition on branch [feature/merge-upstream-1129](https://github.com/kan-linux/ggml-hexagon/tree/feature/merge-upstream-1129). Details can be found at: https://github.com/kan-linux/ggml-hexagon/discussions/83#discussioncomment-20012523
 
-
-
-  Thanks so much to all supporters of project ggml-hexagon since Mar 2024. Hard to say goodbye, best wishes to all of you.
 
 ## Introducing FastRPC-based ggml-hexagon
 
 Pls refer to [Introducing FastRPC-based ggml-hexagon](https://github.com/kan-linux/ggml-hexagon/discussions/84)
+
+
+## PP & TG Performance Comparison: Qualcomm's dspqueue-based ggml-hexagon vs Our FastRPC/mempool-based ggml-hexagon
+
+Pls refer to https://github.com/kantv-linux/ggml-hexagon/discussions/83
 
 ## Sync Policy with Upstream
 Since upstream llama.cpp updates rapidly, this project synchronizes with upstream every weekend (Saturday or Sunday) barring unexpected issues.
