@@ -2638,40 +2638,19 @@ static bool ggml_hexagon_matmul_is_hmx_eligible(
     return true;
 }
 
-// Shared HMX eligibility check: computes standard params from src0/src1/dst
-// and delegates to ggml_hexagon_matmul_is_hmx_eligible. Used by
-// mm_is_hmx_eligible (opfusion gate) to decide QKV/FFN merge eligibility.
-static bool ggml_hexagon_mm_is_hmx_eligible_shared(
-    const struct ggml_tensor * src0,
-    const struct ggml_tensor * src1,
-    const struct ggml_tensor * dst
-) {
-    const bool is_matmul_id = (dst->op == GGML_OP_MUL_MAT_ID);
-    const bool is_batched   = (src0->ne[2] * src0->ne[3] > 1 || src1->ne[2] * src1->ne[3] > 1);
-
-    return ggml_hexagon_matmul_is_hmx_eligible(src0, src1, dst, is_matmul_id, is_batched);
-}
-
-// Gate for QKV/FFN fusion eligibility: returns true when the MUL_MAT
-// is suitable for HMX. Consulted only by is_mergeable_mul_mat to avoid
-// merging MUL_MATs that would benefit from HMX.
-// HMX dispatch itself is decided independently by ggml_hexagon_precompute_mm_params.
-static bool mm_is_hmx_eligible(const ggml_hexagon_session * ctx, const ggml_tensor * t) {
-    if (!ctx->has_hmx) return false;
-    return ggml_hexagon_mm_is_hmx_eligible_shared(t->src[0], t->src[1], t);
-}
-
 // A MUL_MAT is fusion-eligible when:
 //   - src0 is quantized (Q4_0/Q8_0/etc.)
 //   - src1 is F32 (fusion kernels read F32 activations)
-//   - !mm_is_hmx_eligible (avoid merging MUL_MATs that would benefit from HMX)
 // NOTE: fusion is only attempted for MUL_MATs that match the QKV/FFN pattern.
+// HMX-eligible MUL_MATs are mergeable too: the fused NX precompute tries the
+// HMX path first (ggml_hexagon_precompute_fused_mmnx_params).
 static bool is_mergeable_mul_mat(const ggml_hexagon_session * ctx, const ggml_tensor * t) {
+    GGML_UNUSED(ctx);
     if (!t || t->op != GGML_OP_MUL_MAT)   return false;
     if (ggml_get_op_params_i32(t, 1) == GGML_HINT_SRC0_IS_HADAMARD) return false;
     if (t->src[1]->type != GGML_TYPE_F32) return false;
     if (t->src[0]->ne[2] != 1 || t->src[0]->ne[3] != 1) return false;
-    return ggml_is_quantized(t->src[0]->type) && !mm_is_hmx_eligible(ctx, t);
+    return ggml_is_quantized(t->src[0]->type);
 }
 
 static bool is_mergeable_mul_mat_pair(const ggml_hexagon_session * ctx, const ggml_tensor * n1, const ggml_tensor * n2) {
@@ -2743,6 +2722,7 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
     const ggml_hexagon_session * ctx,
     const struct ggml_tensor * src0,
     const struct ggml_tensor * act,
+    const struct ggml_tensor * dst,
     int32_t n_weights,
     struct htp_mm_kernel_params * kparams
 ) {
@@ -2768,8 +2748,8 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
     const bool is_batched = (src0->ne[2] * src0->ne[3] > 1 || ne12 * ne13 > 1);
 
     if (ctx->has_hmx &&
-        ggml_hexagon_matmul_is_hmx_eligible(src0, act, nullptr, false, is_batched)) {
-        if (ggml_hexagon_precompute_hmx_mm_params(ctx, src0, act, nullptr, wtype, ne00_padded, ne01_tiled,
+        ggml_hexagon_matmul_is_hmx_eligible(src0, act, dst, false, is_batched)) {
+        if (ggml_hexagon_precompute_hmx_mm_params(ctx, src0, act, dst, wtype, ne00_padded, ne01_tiled,
                     src0->ne[2], ne11, ne12, ne11_padded, false, is_batched, 0, vtcm_budget, kparams)) {
             kparams->n_weights = (uint8_t) n_weights;
             goto finalize;
@@ -2848,18 +2828,20 @@ static void ggml_hexagon_precompute_fused_qkv_params(
     const ggml_hexagon_session * ctx,
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
+    const struct ggml_tensor * dst,
     struct htp_mm_kernel_params * kparams
 ) {
-    ggml_hexagon_precompute_fused_mmnx_params(ctx, src0, src1, 3, kparams);
+    ggml_hexagon_precompute_fused_mmnx_params(ctx, src0, src1, dst, 3, kparams);
 }
 
 static void ggml_hexagon_precompute_fused_ffn_params(
     const ggml_hexagon_session * ctx,
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
+    const struct ggml_tensor * dst,
     struct htp_mm_kernel_params * kparams
 ) {
-    ggml_hexagon_precompute_fused_mmnx_params(ctx, src0, src1, 2, kparams);
+    ggml_hexagon_precompute_fused_mmnx_params(ctx, src0, src1, dst, 2, kparams);
 }
 
 // Precompute htp_mm_kernel_params on AP side for MUL_MAT in FastRPC/mempool batch path.
@@ -5694,29 +5676,30 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
     //   HMX-eligible MUL_MATs are excluded: fusion redirects to HVX fused
     //   kernels, while HMX-eligible ops benefit more from the HMX pipeline.
     if (!cache_hit) {
-        // Count src usages of each tensor from the FULL compute graph.
-        // Fusable intermediates must have exactly one consumer in the entire
-        // graph (not just DSP ops), otherwise fusion would break other consumers.
-        // Mirrors Qualcomm's ggml_node_has_n_uses() which scans the full cgraph.
-        std::vector<int> src_use_count(n_tensors, 0);
+        // Count src usages of each ORIGINAL ggml tensor from the FULL compute
+        // graph. Fusable intermediates must have exactly one consumer in the
+        // entire graph (not just DSP ops), otherwise fusion would break other
+        // consumers. Keyed by the original tensor pointer; fusion checks look
+        // up through the generic-registered side of each link (unary/GLU ops
+        // register via the opnode dummy pool, so their slots hold copies).
+        std::unordered_map<const ggml_tensor *, int> src_use_count;
         {
-            std::unordered_map<const ggml_tensor *, int32_t> ptr_to_idx;
-            ptr_to_idx.reserve(n_tensors);
-            for (uint32_t i = 0; i < n_tensors; i++) {
-                ptr_to_idx[tensor_src[i]] = (int32_t)i;
-            }
             for (int ni = 0; ni < cgraph->n_nodes; ni++) {
                 const ggml_tensor * node = cgraph->nodes[ni];
                 for (int s = 0; s < GGML_MAX_SRC; s++) {
                     if (node->src[s]) {
-                        auto it = ptr_to_idx.find(node->src[s]);
-                        if (it != ptr_to_idx.end()) {
-                            src_use_count[it->second]++;
-                        }
+                        src_use_count[node->src[s]]++;
                     }
                 }
             }
         }
+
+        // Same-tensor link across op descriptor slots (see src_use_count note).
+        auto same_tensor = [&](int32_t a_idx, int32_t b_idx) {
+            return a_idx >= 0 && b_idx >= 0 &&
+                   tensor_src[a_idx]->data != nullptr &&
+                   tensor_src[a_idx]->data == tensor_src[b_idx]->data;
+        };
 
         std::vector<hex_op_desc> fused_ops;
         fused_ops.reserve(hex_ops.size());
@@ -5742,50 +5725,56 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
             if (is_opfusion_enabled(OPFUSE_RMS_NORM_MUL) && op.opcode == GGML_OP_RMS_NORM && i + 1 < hex_ops.size()) {
                 const hex_op_desc & next = hex_ops[i + 1];
                 if (next.opcode == GGML_OP_MUL &&
-                    next.src_idx[0] == op.dst_idx[0] &&
-                    src_use_count[op.dst_idx[0]] == 1) {
-                    op.htp_opcode = HTP_OP_RMS_NORM_MUL;
-                    op.src_idx[1] = next.src_idx[1];
-                    op.dst_idx[0] = next.dst_idx[0];
+                    same_tensor(next.src_idx[0], op.dst_idx[0]) &&
+                    src_use_count[tensor_src[next.src_idx[0]]] == 1) {
+                    // Fused kparams via the shared solver. Solve BEFORE mutating
+                    // the op: the solver declines some shapes (e.g. 3-D norm
+                    // inputs) and a declined solve must keep the unfused pair
+                    // instead of shipping zeroed kparams.
+                    struct htp_unary_kernel_params tk;
+                    const ggml_tensor * t_in  = tensor_src[op.src_idx[0]];
+                    const ggml_tensor * t_w   = tensor_src[next.src_idx[1]];
+                    const ggml_tensor * t_out = tensor_src[next.dst_idx[0]];
                     size_t consumed = 2;
-                    // fold a trailing residual add: dst = rms_norm(x) * w + r
-                    if (i + 2 < hex_ops.size() && op.dst_idx[0] >= 0 && src_use_count[op.dst_idx[0]] == 1) {
-                        const hex_op_desc & add = hex_ops[i + 2];
-                        int32_t r_idx = -1;
-                        if (add.opcode == GGML_OP_ADD && add.dst_idx[0] >= 0) {
-                            if (add.src_idx[0] == op.dst_idx[0]) {
-                                r_idx = add.src_idx[1];
-                            } else if (add.src_idx[1] == op.dst_idx[0]) {
-                                r_idx = add.src_idx[0];
+                    bool  fused     = false;
+                    if (op.src_idx[0] >= 0 && next.src_idx[1] >= 0 && next.dst_idx[0] >= 0 &&
+                        htp_kparams_solve_rms_norm_mul(ctx, t_in, t_w, t_out, &tk)) {
+                        op.htp_opcode = HTP_OP_RMS_NORM_MUL;
+                        op.src_idx[1] = next.src_idx[1];
+                        op.dst_idx[0] = next.dst_idx[0];
+                        memcpy(op.kernel_params, &tk, sizeof(tk));
+                        fused = true;
+                        // fold a trailing residual add: dst = rms_norm(x) * w + r
+                        if (i + 2 < hex_ops.size() && src_use_count[tensor_src[op.dst_idx[0]]] == 1) {
+                            const hex_op_desc & add = hex_ops[i + 2];
+                            int32_t r_idx = -1;
+                            if (add.opcode == GGML_OP_ADD && add.dst_idx[0] >= 0) {
+                                if (same_tensor(add.src_idx[0], op.dst_idx[0])) {
+                                    r_idx = add.src_idx[1];
+                                } else if (same_tensor(add.src_idx[1], op.dst_idx[0])) {
+                                    r_idx = add.src_idx[0];
+                                }
+                            }
+                            const ggml_tensor * r = (r_idx >= 0) ? tensor_src[r_idx] : nullptr;
+                            if (r_idx >= 0 && r && ggml_are_same_layout(t_in, r)) {
+                                struct htp_unary_kernel_params tk2;
+                                if (htp_kparams_solve_rms_norm_mul_add(ctx, t_in, t_w, r,
+                                        tensor_src[add.dst_idx[0]], &tk2)) {
+                                    op.htp_opcode = HTP_OP_RMS_NORM_MUL_ADD;
+                                    op.src_idx[2] = r_idx;
+                                    op.dst_idx[0] = add.dst_idx[0];
+                                    memcpy(op.kernel_params, &tk2, sizeof(tk2));
+                                    consumed = 3;
+                                }
                             }
                         }
-                        const ggml_tensor * x = (op.src_idx[0] >= 0) ? tensor_src[op.src_idx[0]] : nullptr;
-                        const ggml_tensor * r = (r_idx >= 0) ? tensor_src[r_idx] : nullptr;
-                        if (r_idx >= 0 && x && r && ggml_are_same_layout(x, r)) {
-                            op.htp_opcode = HTP_OP_RMS_NORM_MUL_ADD;
-                            op.src_idx[2] = r_idx;
-                            op.dst_idx[0] = add.dst_idx[0];
-                            consumed      = 3;
-                        }
                     }
-                    // Fused RMS_NORM+MUL kparams via the shared solver (it takes
-                    // the two source tensors and the fused destination).
-                    if (op.src_idx[0] >= 0 && op.src_idx[1] >= 0 && op.dst_idx[0] >= 0) {
-                        if (op.htp_opcode == HTP_OP_RMS_NORM_MUL_ADD) {
-                            htp_kparams_solve_rms_norm_mul_add(ctx,
-                                tensor_src[op.src_idx[0]], tensor_src[op.src_idx[1]], tensor_src[op.src_idx[2]],
-                                tensor_src[op.dst_idx[0]],
-                                (struct htp_unary_kernel_params *) op.kernel_params);
-                        } else {
-                            htp_kparams_solve_rms_norm_mul(ctx,
-                                tensor_src[op.src_idx[0]], tensor_src[op.src_idx[1]], tensor_src[op.dst_idx[0]],
-                                (struct htp_unary_kernel_params *) op.kernel_params);
-                        }
+                    if (fused) {
+                        fused_ops.push_back(op);
+                        i += consumed - 1;
+                        n_rms_norm_mul++;
+                        continue;
                     }
-                    fused_ops.push_back(op);
-                    i += consumed - 1;
-                    n_rms_norm_mul++;
-                    continue;
                 }
             }
 
@@ -5843,7 +5832,7 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
 
                             if (can_fuse_qkv) {
                                 struct htp_mm_kernel_params kparams;
-                                ggml_hexagon_precompute_fused_qkv_params(ctx, n_k->src[0], n_k->src[1], &kparams);
+                                ggml_hexagon_precompute_fused_qkv_params(ctx, n_k->src[0], n_k->src[1], n_q, &kparams);
                                 kparams.n_weights = 3;
                                 // Mempool-pressure guard: when the model doesn't fit the
                                 // single ION mempool, NX-fused weights and the shared activation
@@ -5906,7 +5895,7 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                         const ggml_tensor * n_up   = tensor_src[next.dst_idx[0]];
                         if (is_mergeable_mul_mat_pair(ctx, n_gate, n_up)) {
                             struct htp_mm_kernel_params kparams;
-                            ggml_hexagon_precompute_fused_ffn_params(ctx, n_gate->src[0], n_gate->src[1], &kparams);
+                            ggml_hexagon_precompute_fused_ffn_params(ctx, n_gate->src[0], n_gate->src[1], n_gate, &kparams);
                             kparams.n_weights = 2;
                             // Mempool-pressure guard: see QKV fusion comment for rationale;
                             // crosses mirror_threshold (config [cdsp] mirror_threshold).
@@ -5931,9 +5920,35 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                                 op.dst_idx[2] = -1;
                                 op.dst_idx[3] = -1;
                                 for (int s = 4; s < HTP_OP_MAX_INPUTS; s++) op.src_idx[s] = -1;
-                                memcpy(op.kernel_params, &kparams, sizeof(kparams));
+                                size_t consumed = 1;
+                                // Fold a trailing GLU (gate/up -> GEGLU) into the NX so the
+                                // gate/up activations never round-trip through VTCM/DRAM.
+                                // DISABLED: folded output corrupts (2026-12-02); needs its
+                                // own debugging round against the dspqueue dispatch contract.
+                                if (0 && i + 2 < hex_ops.size()) {
+                                    const hex_op_desc & glu = hex_ops[i + 2];
+                                    if (htp_op_is_glu((uint32_t) glu.htp_opcode) &&
+                                        same_tensor(glu.src_idx[0], op.dst_idx[0]) &&
+                                        same_tensor(glu.src_idx[1], op.dst_idx[1]) &&
+                                        src_use_count[tensor_src[op.dst_idx[0]]] == 1 &&
+                                        src_use_count[tensor_src[op.dst_idx[1]]] == 1) {
+                                        struct htp_mm_kernel_params gk;
+                                        if (htp_kparams_solve_mmnx_glu(ctx,
+                                                tensor_src[op.src_idx[0]], tensor_src[op.src_idx[1]],
+                                                tensor_src[op.src_idx[2]], tensor_src[glu.dst_idx[0]],
+                                                (uint8_t) glu.htp_opcode, &gk)) {
+                                            memcpy(op.kernel_params, &gk, sizeof(gk));
+                                            op.dst_idx[0] = glu.dst_idx[0];
+                                            op.dst_idx[1] = -1;
+                                            consumed = 2;
+                                        }
+                                    }
+                                }
+                                if (consumed == 1) {
+                                    memcpy(op.kernel_params, &kparams, sizeof(kparams));
+                                }
                                 fused_ops.push_back(op);
-                                i += 1;
+                                i += consumed;
                                 n_mul_mat_ffn++;
                                 ctx->n_fused_ffn_cum++;
                                 GGMLHEXAGON_LOG_DEBUG("DBG FFN fusion: gate=%s up=%s | Wgate[t%d] y[t%d] Wup[t%d] | gate[t%d] up[t%d]",
@@ -5963,8 +5978,8 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 op.htp_opcode != HTP_OP_HADAMARD && i + 1 < hex_ops.size()) {
                 const hex_op_desc & next = hex_ops[i + 1];
                 if (next.opcode == GGML_OP_ADD &&
-                    (next.src_idx[0] == op.dst_idx[0] || next.src_idx[1] == op.dst_idx[0])) {
-                    if (src_use_count[op.dst_idx[0]] != 1) {
+                    (same_tensor(next.src_idx[0], op.dst_idx[0]) || same_tensor(next.src_idx[1], op.dst_idx[0]))) {
+                    if (src_use_count[tensor_src[op.dst_idx[0]]] != 1) {
                         n_mm_add_skip_use_count++;
                     } else {
                         int32_t bias_idx = -1;
