@@ -2729,6 +2729,19 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
     memset(kparams, 0, sizeof(*kparams));
     kparams->n_hvx = (uint8_t) ctx->n_hvx;
 
+    // F16-lowered activations: solve against the lowered view so the elem-size
+    // derivations match the shipped tensor descriptor. Identity when untagged.
+    ggml_tensor act_l;
+    ggml_tensor dst_l;
+    if (act && ggml_hexagon_tensor_is_lowered_f16(act)) {
+        act_l = htp_tensor_lower_f16(act);
+        act   = &act_l;
+    }
+    if (dst && ggml_hexagon_tensor_is_lowered_f16(dst)) {
+        dst_l = htp_tensor_lower_f16(dst);
+        dst   = &dst_l;
+    }
+
     const int ne00 = src0->ne[0];
     const int ne01 = src0->ne[1];
     const int ne10 = act->ne[0];
@@ -3163,6 +3176,20 @@ static void ggml_hexagon_precompute_mm_params(
     const int ne02 = src0->ne[2];
     const int ne03 = src0->ne[3];
 
+    // F16-lowered activations: solve against the lowered view so the elem-size
+    // derivations (res_out_elem_size, act_row_size) match the shipped tensor
+    // descriptor. Identity copy when the tag is absent.
+    ggml_tensor src1_l;
+    ggml_tensor dst_l;
+    if (src1 && ggml_hexagon_tensor_is_lowered_f16(src1)) {
+        src1_l = htp_tensor_lower_f16(src1);
+        src1   = &src1_l;
+    }
+    if (dst && ggml_hexagon_tensor_is_lowered_f16(dst)) {
+        dst_l = htp_tensor_lower_f16(dst);
+        dst   = &dst_l;
+    }
+
     // PR-31071: collapse is host-side; DSP no longer rewrites shapes.
     // Mirror htp_kparams_solve_matmul() and feed the solver the collapsed view.
     ggml_tensor src1_c;
@@ -3223,6 +3250,11 @@ static void ggml_hexagon_precompute_mm_params(
         auto it = ctx->mm_params_cache.find(cache_key);
         if (it != ctx->mm_params_cache.end()) {
             *kparams = it->second;
+#if 0 // TEMP-DEBUG: scan-site n_hmx composition (2026-12-03), re-enable when needed
+            printf("[MM-HIT] name=%s ne11=%d n_hmx=%u ktype=%u\n",
+                   dst->name[0] ? dst->name : "?", (int)ne11,
+                   (unsigned)kparams->n_hmx, (unsigned)kparams->kernel_type);
+#endif
             return;
         }
     }
@@ -3237,6 +3269,11 @@ static void ggml_hexagon_precompute_mm_params(
         // HMX not available on this SoC; nothing to count
     } else if (hmx_basic) {
         ctx->n_hmx_basic_pass++;
+#if 0 // TEMP-DEBUG: identify small_n matmuls (2026-12-03), re-enable when needed
+        printf("[MM-PASS] name=%s id=%d ne00=%d ne01=%d ne11=%d ne12=%d\n",
+               dst->name[0] ? dst->name : "?", (int)is_matmul_id,
+               (int)ne00, (int)ne01, (int)ne11, (int)ne12);
+#endif
     } else {
         // Diagnose which condition failed (order matches ggml_hexagon_matmul_is_hmx_eligible)
         if (src0->ne[1] % HTP_TENSOR_TILE_N_ROWS != 0 && is_matmul_id) {
@@ -3253,6 +3290,11 @@ static void ggml_hexagon_precompute_mm_params(
             int m = is_matmul_id ? (int)ne12 : (int)ne11;
             if (m <= HTP_MM_HMX_MIN_NROWS) {
                 ctx->n_hmx_basic_fail_small_n++;
+#if 0 // TEMP-DEBUG: identify small_n matmuls (2026-12-03), re-enable when needed
+                printf("[MM-SMALLN] name=%s id=%d ne00=%d ne01=%d ne11=%d ne12=%d m=%d\n",
+                       dst->name[0] ? dst->name : "?", (int)is_matmul_id,
+                       (int)ne00, (int)ne01, (int)ne11, (int)ne12, m);
+#endif
             }
         }
     }
@@ -3278,6 +3320,7 @@ finalize:
     kparams->n_hvx    = (uint8_t) ctx->n_threads;
     kparams->div_ne12_ne1 = init_fastdiv_values((uint32_t)(ne12 * ne11));
     kparams->div_ne1      = init_fastdiv_values((uint32_t) ne11);
+    kparams->div_ne12     = init_fastdiv_values((uint32_t) ne12);
     kparams->div_r2       = init_fastdiv_values(ne02 > 0 ? (uint32_t)(ne12 / ne02) : 1);
     kparams->div_r3       = init_fastdiv_values(ne03 > 0 ? (uint32_t)(ne13 / ne03) : 1);
 
@@ -5405,6 +5448,41 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
             return result;
         }
 
+        // F16 activation lowering - BLOCKED, kept as a documented no-op.
+        //
+        // Goal (mirrors dspqueue's htp_lower_graph, which reports
+        // saved=1.079 GB/batch): tag internal F32 activation roots so kernels
+        // store them as F16. The tag analysis re-solves kparams and is
+        // expensive, so it must run only when the graph descriptors are
+        // rebuilt (cache miss) - matching dspqueue.
+        //
+        // Two blockers found 2026-12-03:
+        // 1. htp_lower_is_root_candidate gates on
+        //    !ggml_backend_buffer_is_host(buffer), a proxy for "the CPU never
+        //    touches these bytes" that matches dspqueue's non-host activation
+        //    buffer. fastrpc keeps activations in the main mempool buffer
+        //    (is_host=true so ggml writes tensor->data directly), so the gate
+        //    rejects every activation and the pass is a no-op.
+        // 2. Re-homing the candidate roots to a non-host dummy buffer around
+        //    the call made the pass tag tensors, but the batch then failed at
+        //    the DSP boundary (ggml_htp_execute_batch 0x8000040d) and the
+        //    fusion outcome shifted (726 -> 831 ops/batch): the lowered dummy
+        //    views that htp_lower_opnode swaps into node.inputs[] change the
+        //    data-pointer identity that Phase-3 fusion adjacency keys on.
+        //
+        // Enabling this needs a scoped integration (descriptor + kparams +
+        // fusion identity + the candidate gate), not a call-site patch.
+        // htp_lower_reset_graph/htp_lower_graph stay linked and unused below.
+        if (0 && !cache_hit) {
+            std::vector<htp_opnode> lower_nodes;
+            lower_nodes.reserve(supported_nodes.size());
+            for (auto * node : supported_nodes) {
+                lower_nodes.emplace_back(htp_op_remap(node), node);
+            }
+            htp_lower_reset_graph(cgraph);
+            htp_lower_graph(ctx, cgraph, lower_nodes);
+        }
+
         tensor_src.reserve(cgraph->n_nodes);
         if (!cache_hit) {
             hex_ops.reserve(supported_nodes.size());
@@ -5535,6 +5613,16 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
                     const bool is_matmul_id = (node->op == GGML_OP_MUL_MAT_ID);
                     ggml_hexagon_precompute_mm_params(ctx, node->src[0], node->src[1], node, op, is_matmul_id, NULL);
+#if 0 // TEMP-DEBUG: scan-site n_hmx composition (2026-12-03), re-enable when needed
+                    {
+                        const struct htp_mm_kernel_params * kp_dbg =
+                            (const struct htp_mm_kernel_params *) op.kernel_params;
+                        printf("[MM-SCAN] name=%s id=%d raw_ne11=%d raw_ne12=%d raw_ne13=%d n_hmx=%u ktype=%u vtcm=%d\n",
+                               node->name[0] ? node->name : "?", (int)is_matmul_id,
+                               (int)node->src[1]->ne[1], (int)node->src[1]->ne[2], (int)node->src[1]->ne[3],
+                               (unsigned)kp_dbg->n_hmx, (unsigned)kp_dbg->kernel_type, (int)kp_dbg->vtcm_size);
+                    }
+#endif
                     ctx->n_mul_mat_total_cum++;
                     if (((const struct htp_mm_kernel_params *) op.kernel_params)->n_hmx) {
                         ctx->n_hmx_used_cum++;
@@ -6523,15 +6611,20 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
 
         // weights may be stored in a different format (see set_tensor);
         // the NPU only knows the storage-type kernels
-        td->type  = (int32_t)ggml_hexagon_weight_dsp_type(t->type);
-        td->ne[0] = (int32_t)t->ne[0]; td->ne[1] = (int32_t)t->ne[1];
-        td->ne[2] = (int32_t)t->ne[2]; td->ne[3] = (int32_t)t->ne[3];
-        td->nb[0] = (int32_t)t->nb[0]; td->nb[1] = (int32_t)t->nb[1];
-        td->nb[2] = (int32_t)t->nb[2]; td->nb[3] = (int32_t)t->nb[3];
+        // F16-lowered activations (HTP_TENSOR_LOWERED_F16) are stored compacted:
+        // report the lowered type/strides/pointer/size so the descriptor matches
+        // the kparams solved for the same view. htp_tensor_lower_f16 is an
+        // identity copy when the tag is absent.
+        const struct ggml_tensor lt = htp_tensor_lower_f16(t);
+        td->type  = (int32_t)ggml_hexagon_weight_dsp_type(lt.type);
+        td->ne[0] = (int32_t)lt.ne[0]; td->ne[1] = (int32_t)lt.ne[1];
+        td->ne[2] = (int32_t)lt.ne[2]; td->ne[3] = (int32_t)lt.ne[3];
+        td->nb[0] = (int32_t)lt.nb[0]; td->nb[1] = (int32_t)lt.nb[1];
+        td->nb[2] = (int32_t)lt.nb[2]; td->nb[3] = (int32_t)lt.nb[3];
         memcpy(td->op_params, t->op_params, sizeof(td->op_params));
-        td->data_len = (uint32_t)ggml_nbytes(t);
+        td->data_len = (uint32_t)htp_tensor_nbytes(t);
 
-        const char * data_ptr = (const char *)t->data;
+        const char * data_ptr = (const char *)htp_tensor_data_ptr(t);
         if (data_ptr >= pool_base && data_ptr < pool_base + (ptrdiff_t)pool_size) {
             // mempool tensor: direct offset
             td->data_offset = (uint32_t)(data_ptr - pool_base);
