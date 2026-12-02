@@ -5923,24 +5923,46 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                                 size_t consumed = 1;
                                 // Fold a trailing GLU (gate/up -> GEGLU) into the NX so the
                                 // gate/up activations never round-trip through VTCM/DRAM.
-                                // DISABLED: folded output corrupts (2026-12-02); needs its
-                                // own debugging round against the dspqueue dispatch contract.
-                                if (0 && i + 2 < hex_ops.size()) {
+                                // Mirrors htp-fusion.cpp fuse_mul_mat_nx_glu: the fused op
+                                // must ship opcode MUL_MAT_NX_GLU (the kernel routes the GLU
+                                // output path on the opcode, not on kparams.glu_op) and the
+                                // gate/up order must follow the GLU's src order.
+                                if (i + 2 < hex_ops.size()) {
                                     const hex_op_desc & glu = hex_ops[i + 2];
                                     if (htp_op_is_glu((uint32_t) glu.htp_opcode) &&
-                                        same_tensor(glu.src_idx[0], op.dst_idx[0]) &&
-                                        same_tensor(glu.src_idx[1], op.dst_idx[1]) &&
                                         src_use_count[tensor_src[op.dst_idx[0]]] == 1 &&
                                         src_use_count[tensor_src[op.dst_idx[1]]] == 1) {
-                                        struct htp_mm_kernel_params gk;
-                                        if (htp_kparams_solve_mmnx_glu(ctx,
-                                                tensor_src[op.src_idx[0]], tensor_src[op.src_idx[1]],
-                                                tensor_src[op.src_idx[2]], tensor_src[glu.dst_idx[0]],
-                                                (uint8_t) glu.htp_opcode, &gk)) {
-                                            memcpy(op.kernel_params, &gk, sizeof(gk));
-                                            op.dst_idx[0] = glu.dst_idx[0];
-                                            op.dst_idx[1] = -1;
-                                            consumed = 2;
+                                        int32_t w_gate_i = -1, w_up_i = -1;
+                                        if (same_tensor(glu.src_idx[0], op.dst_idx[0]) &&
+                                            same_tensor(glu.src_idx[1], op.dst_idx[1])) {
+                                            w_gate_i = op.src_idx[0];
+                                            w_up_i   = op.src_idx[1];
+                                        } else if (same_tensor(glu.src_idx[0], op.dst_idx[1]) &&
+                                                   same_tensor(glu.src_idx[1], op.dst_idx[0])) {
+                                            w_gate_i = op.src_idx[1];
+                                            w_up_i   = op.src_idx[0];
+                                        }
+                                        if (w_gate_i >= 0 && w_up_i >= 0) {
+                                            const ggml_tensor * w_gate = tensor_src[w_gate_i];
+                                            const ggml_tensor * w_up   = tensor_src[w_up_i];
+                                            const ggml_tensor * act    = tensor_src[op.src_idx[2]];
+                                            const ggml_tensor * dst    = tensor_src[glu.dst_idx[0]];
+                                            const bool collapse =
+                                                htp_matmul_can_collapse(w_gate, act, dst) &&
+                                                htp_matmul_can_collapse(w_up, act, dst);
+                                            const ggml_tensor x_c = collapse ? htp_tensor_collapse_rows(act) : *act;
+                                            const ggml_tensor d_c = collapse ? htp_tensor_collapse_rows(dst) : *dst;
+                                            struct htp_mm_kernel_params gk;
+                                            if (htp_kparams_solve_mmnx_glu(ctx, w_gate, w_up,
+                                                    &x_c, &d_c, (uint8_t) glu.htp_opcode, &gk)) {
+                                                memcpy(op.kernel_params, &gk, sizeof(gk));
+                                                op.htp_opcode = HTP_OP_MUL_MAT_NX_GLU;
+                                                op.src_idx[0] = w_gate_i;
+                                                op.src_idx[1] = w_up_i;
+                                                op.dst_idx[0] = glu.dst_idx[0];
+                                                op.dst_idx[1] = -1;
+                                                consumed = 2;
+                                            }
                                         }
                                     }
                                 }
