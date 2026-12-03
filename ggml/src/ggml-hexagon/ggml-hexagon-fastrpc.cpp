@@ -5538,6 +5538,9 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
         // Register this node's tensors in a fixed order so cache-hit rebuild
         // produces the same indices as cache-miss. Writes src_idx/dst_idx when
         // op_out is non-null. Returns false if the node should be skipped.
+        // With op_out null (cache hit) the kparams solves are skipped: a solve
+        // only writes kernel_params back and never mutates the views registered
+        // below, so the indices stay identical.
         auto register_node_tensors = [&](ggml_tensor * node, hex_op_desc * op_out) -> bool {
             auto set_src = [&](int s, int32_t idx) { if (op_out) op_out->src_idx[s] = idx; };
             auto set_dst = [&](int d, int32_t idx) { if (op_out) op_out->dst_idx[d] = idx; };
@@ -5545,7 +5548,7 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
             if (node->op == GGML_OP_MUL_MAT &&
                 ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
                 htp_opnode tmp(HTP_OP_HADAMARD, node);
-                if (!htp_kparams_solve(ctx, tmp)) {
+                if (op_out && !htp_kparams_solve(ctx, tmp)) {
                     return false;
                 }
                 if (op_out) {
@@ -5580,7 +5583,7 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 // null scratch keeps the collapsed views in tmp's dummy pool,
                 // which is exactly what get_or_add_dummy_idx packs below.
                 htp_lower_opnode(ctx, tmp);
-                if (!htp_kparams_solve(ctx, tmp)) {
+                if (op_out && !htp_kparams_solve(ctx, tmp)) {
                     return false;
                 }
                 if (op_out) {
