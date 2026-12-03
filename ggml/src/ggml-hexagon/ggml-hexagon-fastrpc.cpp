@@ -5406,6 +5406,7 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
             ggml_tensor * node = cgraph->nodes[i];
             if (!node) continue;
             h ^= (uint64_t)node->op; h *= 0x100000001b3ULL;
+            h ^= (uint64_t)node->type; h *= 0x100000001b3ULL;
             for (int j = 0; j < 4; j++) { h ^= (uint64_t)node->ne[j]; h *= 0x100000001b3ULL; }
             for (int j = 0; j < 4; j++) { h ^= (uint64_t)node->nb[j]; h *= 0x100000001b3ULL; }
             for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -5413,6 +5414,7 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 if (src) {
                     h ^= (uint64_t)(uintptr_t)src ^ (uint64_t)j;
                     h *= 0x100000001b3ULL;
+                    h ^= (uint64_t)src->type; h *= 0x100000001b3ULL;
                     // Hash src shape/strides so KV-cache ne[2] growth
                     // across TG steps invalidates the cache entry.
                     for (int k = 0; k < 4; k++) { h ^= (uint64_t)src->ne[k]; h *= 0x100000001b3ULL; }
@@ -5864,10 +5866,16 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
         }
 
         // Same-tensor link across op descriptor slots (see src_use_count note).
+        // Compared through htp_tensor_data_ptr rather than ->data: raw,
+        // htp_tensor_collapse_rows and htp_tensor_lower_f16 registrations of one
+        // source disagree on ->data once F16 lowering is on (only the lowered
+        // path compacts a view's pointer), while the effective data pointer is
+        // derivation-independent. With no lowering flag set it returns ->data
+        // unchanged, so this is a no-op today.
         auto same_tensor = [&](int32_t a_idx, int32_t b_idx) {
             return a_idx >= 0 && b_idx >= 0 &&
-                   tensor_src[a_idx]->data != nullptr &&
-                   tensor_src[a_idx]->data == tensor_src[b_idx]->data;
+                   htp_tensor_data_ptr(tensor_src[a_idx]) != nullptr &&
+                   htp_tensor_data_ptr(tensor_src[a_idx]) == htp_tensor_data_ptr(tensor_src[b_idx]);
         };
 
         std::vector<hex_op_desc> fused_ops;
