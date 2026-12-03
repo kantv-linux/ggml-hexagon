@@ -277,6 +277,12 @@ struct ggml_hexagon_session {
     int64_t  cum_p7_us;                         // Phase 7: allocate batch descriptor in mempool
     int64_t  cum_p8_us;                         // Phase 8: descriptor construction
 
+    // Phase 2 sub-breakdown (where the cache-hit rebuild cost actually goes)
+    int64_t  cum_p2_repack_us;                  // fallback weight-repack scan
+    int64_t  cum_p2_loop_us;                    // tensor_src register loop (whole)
+    int64_t  cum_p2_lower_us;                   // htp_lower_opnode view derivation (part of loop)
+    int64_t  cum_p2_collapse_us;                // htp_tensor_collapse_rows copies (part of loop)
+
     // Phase 9: FastRPC doorbell call (cumulative) + 2-way breakdown
     int64_t  cum_p9_us;                         // cumulative FastRPC time
     // p9 2-way breakdown: split the AP-side setup and NPU exec so we can
@@ -1620,6 +1626,12 @@ static void ggmlhexagon_dump_perf_stats(const ggml_hexagon_session * ctx) {
                              (long long)ctx->cum_p8_us, (long long)ctx->cum_p9_us,
                              (long long)ctx->cum_p10_us,
                              (long long)ctx->cum_unaccounted_us);
+    GGMLHEXAGON_LOG_VERBOSE("p2 sub cumulative: repack=%lld loop=%lld (lower=%lld collapse=%lld -> other=%lld) us",
+                             (long long)ctx->cum_p2_repack_us,
+                             (long long)ctx->cum_p2_loop_us,
+                             (long long)ctx->cum_p2_lower_us,
+                             (long long)ctx->cum_p2_collapse_us,
+                             (long long)(ctx->cum_p2_loop_us - ctx->cum_p2_lower_us - ctx->cum_p2_collapse_us));
     // Fine-grained: 2-way p9 split + per-call distribution
     GGMLHEXAGON_LOG_VERBOSE("p9 2-way cumulative: rpc_setup=%lld dsp_exec=%lld us (sum=%lld)",
                              (long long)ctx->cum_p9_rpc_setup_us,
@@ -5187,6 +5199,10 @@ ggml_hexagon_session::ggml_hexagon_session(int dev_id, ggml_backend_dev_t dev)
       cum_p6_us(0),
       cum_p7_us(0),
       cum_p8_us(0),
+      cum_p2_repack_us(0),
+      cum_p2_loop_us(0),
+      cum_p2_lower_us(0),
+      cum_p2_collapse_us(0),
       cum_p9_us(0),
       cum_p9_rpc_setup_us(0),
       cum_p9_dsp_exec_us(0),
@@ -5506,10 +5522,18 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
     // Fallback repack pass: normally runs at graph_optimize (reserve time) so
     // the one-time cost stays out of the first prompt-eval window. Still needed
     // when graph_optimize is disabled or graph_compute runs without a scheduler.
-    ggmlhexagon_repack_graph_weights(ctx, cgraph);
+    {
+        const int64_t ts = ggml_time_us();
+        ggmlhexagon_repack_graph_weights(ctx, cgraph);
+        ctx->cum_p2_repack_us += ggml_time_us() - ts;
+    }
 
     // ---- Phase 2: rebuild tensor_src always; build op descriptors on miss ----
+    const int64_t t_p2_loop = ggml_time_us();
     {
+        // p2 sub-breakdown accumulators; drained into ctx at the end of Phase 2
+        int64_t p2_lower_acc   = 0;
+        int64_t p2_collapse_acc = 0;
         std::unordered_map<ggml_tensor *, int32_t> tensor_index_map;
         tensor_index_map.reserve(cgraph->n_nodes * 2);
         auto get_or_add_tensor_idx = [&](ggml_tensor * t) -> int32_t {
@@ -5531,7 +5555,9 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
         };
         auto get_or_add_collapsed_idx = [&](ggml_tensor * t) -> int32_t {
             if (!t) return -1;
+            const int64_t ts = ggml_time_us();
             collapsed_pool.push_back(htp_tensor_collapse_rows(t));
+            p2_collapse_acc += ggml_time_us() - ts;
             return get_or_add_tensor_idx(&collapsed_pool.back());
         };
 
@@ -5582,7 +5608,11 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 // for 16 KB rows applied to 1 MB rows). htp_lower_opnode with a
                 // null scratch keeps the collapsed views in tmp's dummy pool,
                 // which is exactly what get_or_add_dummy_idx packs below.
-                htp_lower_opnode(ctx, tmp);
+                {
+                    const int64_t ts = ggml_time_us();
+                    htp_lower_opnode(ctx, tmp);
+                    p2_lower_acc += ggml_time_us() - ts;
+                }
                 if (op_out && !htp_kparams_solve(ctx, tmp)) {
                     return false;
                 }
@@ -5762,7 +5792,10 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 ctx->cgraph_cache.erase(content_hash);
             }
         }
+        ctx->cum_p2_lower_us    += p2_lower_acc;
+        ctx->cum_p2_collapse_us += p2_collapse_acc;
     }  // end Phase 2
+    ctx->cum_p2_loop_us += ggml_time_us() - t_p2_loop;
 
     t_p2 = t_start; t_start = ggml_time_us(); ctx->cum_p2_us += t_start - t_p2;
 
