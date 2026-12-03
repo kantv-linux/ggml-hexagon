@@ -118,6 +118,12 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 
 Pls refer to [Introducing FastRPC-based ggml-hexagon](https://github.com/kan-linux/ggml-hexagon/discussions/84)
 
+
+## PP & TG Performance Comparison
+
+Pls refer to [FastRPC-based ggml-hexagon vs Qualcomm's dspqueue-based ggml-hexagon](https://github.com/kantv-linux/ggml-hexagon/discussions/83)
+
+
 ## Sync Policy with Upstream
 Since upstream llama.cpp updates rapidly, this project synchronizes with upstream every weekend (Saturday or Sunday) barring unexpected issues.
 
