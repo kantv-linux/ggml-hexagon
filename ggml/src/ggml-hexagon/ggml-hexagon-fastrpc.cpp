@@ -355,7 +355,11 @@ struct ggml_hexagon_session {
         int n_nodes = 0;
         int n_tensors = 0;
         int n_ops = 0;
+        // Derived registration state, owned together: tensor_src's dummy slots
+        // point into collapsed_pool, so the two must share one lifetime. A hit
+        // reuses both instead of re-running the register loop.
         std::vector<ggml_tensor *> tensor_src;
+        std::deque<ggml_tensor>    collapsed_pool;
         std::vector<ggml_tensor *> supported_nodes;
         std::vector<hex_op_desc>   hex_ops;
         std::vector<uint8_t>       is_weight;   // per-tensor boolean
@@ -5352,12 +5356,10 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
     // graph_compute calls so cached weight data stays valid in the mempool.
     std::vector<size_t>         persistent_region_indices;
 
-    // Storage for cache-miss path; on cache hit we reference cached vectors
-    // directly to avoid copying ~20-110 KB of descriptors per call.
+    // Storage for the cache-disabled fallback path. When the graph cache is on,
+    // the cache entry owns this state instead (see cgraph_cache_entry).
     std::vector<ggml_tensor *>  local_tensor_src;
-    // PR-31071 collapsed views referenced by local_tensor_src. Must outlive all
-    // phases that walk tensor_src (same lifetime as local_tensor_src).
-    std::deque<ggml_tensor>     collapsed_pool;
+    std::deque<ggml_tensor>     local_collapsed_pool;
     std::vector<hex_op_desc>    local_hex_ops;
     std::vector<uint8_t>        local_is_weight;
     std::vector<uint32_t>       local_mirror_offset;  // per-tensor heap mirror mempool offset, UINT32_MAX = none
@@ -5442,21 +5444,40 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
         ctx->cgraph_cache_misses++;
     }
 
-    // Bind to cached op descriptors on hit, local vectors on miss. tensor_src
-    // is ALWAYS rebuilt from the current cgraph to ensure Phase 5/8 see live
-    // tensor pointers. The cached tensor pointers are valid (persistent structs)
-    // but rebuilding from the current cgraph guarantees consistency with the
-    // live graph state and avoids subtle drift from graph cache reuse.
-    std::vector<ggml_tensor *> & tensor_src = local_tensor_src;
-    std::vector<hex_op_desc>   & hex_ops    = cache_hit ? cached_entry->hex_ops     : local_hex_ops;
-    std::vector<uint8_t>       & is_weight  = cache_hit ? cached_entry->is_weight   : local_is_weight;
+    // Where the derived registration state lives. On hit the cached entry
+    // already holds it; on miss we build straight into a fresh entry so the
+    // dummy-view pointers stay valid across calls. Only the cache-disabled
+    // path falls back to locals. The content hash covers node->op/ne/nb,
+    // every src's ptr/ne/nb/data, node->data and op_params, so the derived
+    // views are pure functions of what was hashed - the same trust already
+    // placed in the cached hex_ops.
+    ggml_hexagon_session::cgraph_cache_entry * entry_ptr = nullptr;
+    if (cache_hit) {
+        entry_ptr = cached_entry;
+    } else if (g_hexagon_appcfg.enable_graph_cache) {
+        entry_ptr = &ctx->cgraph_cache[content_hash];
+        entry_ptr->content_hash = content_hash;
+        entry_ptr->n_nodes = cgraph->n_nodes;
+        // operator[] can hand back a stale half-built entry (e.g. a previous
+        // batch aborted mid-build); start from empty so indices line up.
+        entry_ptr->tensor_src.clear();
+        entry_ptr->collapsed_pool.clear();
+        entry_ptr->supported_nodes.clear();
+        entry_ptr->hex_ops.clear();
+        entry_ptr->is_weight.clear();
+    }
+    std::vector<ggml_tensor *> & tensor_src     = entry_ptr ? entry_ptr->tensor_src     : local_tensor_src;
+    std::deque<ggml_tensor>    & collapsed_pool = entry_ptr ? entry_ptr->collapsed_pool : local_collapsed_pool;
+    std::vector<hex_op_desc>   & hex_ops        = cache_hit ? cached_entry->hex_ops     : local_hex_ops;
+    std::vector<uint8_t>       & is_weight      = cache_hit ? cached_entry->is_weight   : local_is_weight;
 
     if (cache_hit) {
         n_tensors = (uint32_t)cached_entry->n_tensors;
         n_ops     = (uint32_t)cached_entry->n_ops;
     }
 
-    // ---- Collect supported ops (always, to rebuild tensor_src) ----
+    // ---- Collect supported ops (always: the miss path builds from it, the hit
+    // path compares its size against the cached entry as a collision guard) ----
     {
         supported_nodes.reserve(cgraph->n_nodes);
         for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -5473,6 +5494,9 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
 
         if (supported_nodes.empty()) {
             GGMLHEXAGON_LOG_ALWAYS("return result %d", result);
+            if (entry_ptr) {
+                ctx->cgraph_cache.erase(content_hash);
+            }
             return result;
         }
 
@@ -5687,6 +5711,11 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                             ctx->ion_regions.erase(ctx->ion_regions.begin() + ri);
                         }
                         ctx->rpc_mempool_usage = saved_mempool_usage;
+                        // The eager cache entry is only half-built here; drop it
+                        // so the next call does not take it for a hit.
+                        if (entry_ptr) {
+                            ctx->cgraph_cache.erase(content_hash);
+                        }
                         return GGML_STATUS_FAILED;
                     }
                 } else if (node->op == GGML_OP_FLASH_ATTN_EXT) {
@@ -5778,18 +5807,22 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 }
             }
         } else {
-            // Cache hit: rebuild tensor_src with the same register_node_tensors
-            // order as the miss path so hex_ops indices still line up.
-            for (auto * node : supported_nodes) {
-                register_node_tensors(node, nullptr);
-            }
-
-            // Verify rebuilt tensor_src matches cached n_tensors (sanity check).
-            // A mismatch means a 64-bit hash collision; invalidate the entry.
-            if ((uint32_t)tensor_src.size() != n_tensors) {
-                GGMLHEXAGON_LOG_WARN("graph-cache: tensor_src size mismatch: rebuilt=%u cached=%u; "
-                                     "invalidating cache entry", (uint32_t)tensor_src.size(), n_tensors);
+            // Cache hit: tensor_src and collapsed_pool already hold the derived
+            // registration state from the miss that built this entry, so the
+            // register loop is skipped entirely.
+            //
+            // Cheap collision guard: the entry was keyed on content_hash alone,
+            // so a 64-bit collision would hand us another graph's descriptors.
+            // The supported-node count is free to compare here (p1 rebuilt it)
+            // and differs for any real collision. Fail closed: erasing the entry
+            // invalidates the tensor_src/collapsed_pool references bound above,
+            // so the batch cannot keep running on them.
+            if (entry_ptr->supported_nodes.size() != supported_nodes.size()) {
+                GGMLHEXAGON_LOG_ERROR("graph-cache: node count mismatch: cached=%zu live=%zu; "
+                                      "invalidating cache entry and aborting batch",
+                                      entry_ptr->supported_nodes.size(), supported_nodes.size());
                 ctx->cgraph_cache.erase(content_hash);
+                return GGML_STATUS_FAILED;
             }
         }
         ctx->cum_p2_lower_us    += p2_lower_acc;
@@ -6228,15 +6261,13 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
     n_ops = (uint32_t)hex_ops.size();
 
     // ---- Cache save: store Phase 1/2/3 result keyed by content_hash ----
-    // Only on miss. operator[] safely creates entry if absent; on hit we
-    // already restored from cache, so skip the assign work entirely.
-    if (!cache_hit) {
-        auto & entry = ctx->cgraph_cache[content_hash];
-        entry.content_hash = content_hash;
-        entry.n_nodes   = cgraph->n_nodes;
+    // Only on miss, and only when the cache is on. tensor_src/collapsed_pool
+    // were built straight into the entry above, so only the remaining fields
+    // are copied over here.
+    if (!cache_hit && entry_ptr) {
+        auto & entry = *entry_ptr;
         entry.n_tensors = (int)n_tensors;
         entry.n_ops     = (int)n_ops;
-        entry.tensor_src.assign(tensor_src.begin(), tensor_src.end());
         entry.supported_nodes.assign(supported_nodes.begin(), supported_nodes.end());
         entry.hex_ops.assign(hex_ops.begin(), hex_ops.end());
         entry.is_weight.assign(is_weight.begin(), is_weight.end());
