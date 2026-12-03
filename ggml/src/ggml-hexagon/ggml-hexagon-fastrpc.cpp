@@ -2713,6 +2713,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     bool is_batched,
     size_t src2_size,
     size_t vtcm_budget,
+    bool allow_int_hmx,
     struct htp_mm_kernel_params * kparams
 );
 
@@ -2765,8 +2766,11 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
 
     if (ctx->has_hmx &&
         ggml_hexagon_matmul_is_hmx_eligible(src0, act, dst, false, is_batched)) {
+        // allow_int_hmx=false: W8A8 INT-HMX corrupts fused NX output (garbled
+        // logits on gemma4-e4b/nanbeige-3b); see ggml_hexagon_precompute_hmx_mm_params.
         if (ggml_hexagon_precompute_hmx_mm_params(ctx, src0, act, dst, wtype, ne00_padded, ne01_tiled,
-                    src0->ne[2], ne11, ne12, ne11_padded, false, is_batched, 0, vtcm_budget, kparams)) {
+                    src0->ne[2], ne11, ne12, ne11_padded, false, is_batched, 0, vtcm_budget,
+                    /*allow_int_hmx=*/false, kparams)) {
             kparams->n_weights = (uint8_t) n_weights;
             goto finalize;
         }
@@ -2883,6 +2887,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     bool is_batched,
     size_t src2_size,
     size_t vtcm_budget,
+    bool allow_int_hmx,
     struct htp_mm_kernel_params * kparams
 ) {
     const int n_hvx = (int) ctx->n_hvx;
@@ -2911,8 +2916,11 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     // Mirror htp-kparams.cpp: prefer INT-HMX (W8A8) for tiled quantized weights
     // when opt_mm_select >= 3. The chunk solver must be told which kernel runs
     // (it changes the m alignment), so it is called with the selected type.
+    // Fused NX passes allow_int_hmx=false: the W8A8 NX kernel corrupts output
+    // (garbled logits with QKV/FFN fusion), so NX stays on FP16 HMX until it is
+    // fixed.
     const uint32_t min_k          = htp_int_hmx_min_k(wtype);
-    const bool     allow_w8a8     = (opt_mm_select >= 3) &&
+    const bool     allow_w8a8     = allow_int_hmx && (opt_mm_select >= 3) &&
                                     (!dst || ggml_prec_get_acc(dst) != GGML_PREC_F32);
     const bool     use_int_hmx    = is_tiled_w && htp_is_int_hmx_weight_type(wtype) && allow_w8a8 &&
                                     ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0;
@@ -3306,7 +3314,7 @@ static void ggml_hexagon_precompute_mm_params(
         if (ggml_hexagon_precompute_hmx_mm_params(
                 ctx, src0, src1, dst, wtype, ne00_padded, ne01_padded,
                 ne02, ne11, ne12, ne11_padded, is_matmul_id, is_batched,
-                src2_size, vtcm_budget, kparams)) {
+                src2_size, vtcm_budget, /*allow_int_hmx=*/true, kparams)) {
             ctx->n_hmx_vtcm_pass++;
             goto finalize;
         }
