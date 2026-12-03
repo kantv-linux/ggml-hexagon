@@ -115,7 +115,8 @@
 // htp-common.h declares these extern; Qualcomm's dspqueue-based ggml-hexagon defines them in ggml-hexagon.cpp.
 // The kparams solvers (htp-kparams.cpp) and the shared inline helpers in htp-common.h read them,
 // so ALL of them must be defined here to avoid link failure.
-// This important change was introduced on 2026-10-25 due to a major upstream refactoring by Qualcomm's team. In other words, the following global variables were not present in the FastRPC/mempool-based ggml-hexagon prior to 2026-10-25.
+// This important change was introduced on 2026-10-25 due to a major upstream refactoring by Qualcomm's team.
+// In other words, the following global variables were not present in the FastRPC/mempool-based ggml-hexagon prior to 2026-10-25.
 // Example: https://github.com/kantv-linux/ggml-hexagon/blob/58c6e35b511b65186491bc8b1ea78c96a2c305c6/ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
 // Begin global vars
 int    opt_arch       = 0;    // autodetect
