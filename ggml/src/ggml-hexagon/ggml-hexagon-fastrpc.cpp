@@ -115,6 +115,9 @@
 // htp-common.h declares these extern; Qualcomm's dspqueue-based ggml-hexagon defines them in ggml-hexagon.cpp.
 // The kparams solvers (htp-kparams.cpp) and the shared inline helpers in htp-common.h read them,
 // so ALL of them must be defined here to avoid link failure.
+// This important change was introduced on 2026-10-25 due to a major upstream refactoring by Qualcomm's team. In other words, the following global variables were not present in the FastRPC/mempool-based ggml-hexagon prior to 2026-10-25.
+// Example: https://github.com/kantv-linux/ggml-hexagon/blob/58c6e35b511b65186491bc8b1ea78c96a2c305c6/ggml/src/ggml-hexagon/ggml-hexagon-fastrpc.cpp
+// Begin global vars
 int    opt_arch       = 0;    // autodetect
 size_t opt_ndev       = 1;
 size_t opt_nhvx       = 0;    // use all
@@ -144,6 +147,7 @@ int    opt_oppoll      = 0;
 int    opt_opfusion    = 1;
 int    opt_oplower     = 1;   // lower internal F32 ops to F16 (0: off, 1: on)
 int    opt_rt_repack   = 1;   // runtime repacking: 0 = disabled, 1 = quantized only, 2 = always
+// End global vars
 
 // Forward declarations
 static bool                  ggmlhexagon_is_op_on_device(ggml_backend_dev_t dev, const ggml_tensor * op);
