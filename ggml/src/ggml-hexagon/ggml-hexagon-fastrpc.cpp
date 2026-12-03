@@ -2675,13 +2675,79 @@ static bool ggml_hexagon_matmul_is_hmx_eligible(
 // NOTE: fusion is only attempted for MUL_MATs that match the QKV/FFN pattern.
 // HMX-eligible MUL_MATs are mergeable too: the fused NX precompute tries the
 // HMX path first (ggml_hexagon_precompute_fused_mmnx_params).
+// TEMP-DEBUG: fusion reject-reason counters for the F16-lowering bring-up.
+// Phase-3 fusion drops 726 -> 831 ops once lowering is on; these record which
+// condition of the mergeability predicates actually rejects. #if 0 out once
+// settled (keep the code, per the project rule).
+#define FUSE_REJECT_DBG 1
+#if FUSE_REJECT_DBG
+static int dbg_fuse_mm_src1_type;    // is_mergeable_mul_mat: src1->type != F32
+static int dbg_fuse_mm_src1_null;    // is_mergeable_mul_mat: src1 missing
+static int dbg_fuse_mm_other;        // is_mergeable_mul_mat: any other reason
+static int dbg_fuse_mm_pass;
+static int dbg_fuse_pair_src1_ptr;   // pair: activations are different tensors
+static int dbg_fuse_pair_other;
+static int dbg_fuse_pair_pass;
+static int dbg_fuse_qkv_src1_ptr;    // qkv: activations are different tensors
+static int dbg_fuse_qkv_other;
+static int dbg_fuse_qkv_pass;
+static int dbg_fuse_src1_type_seen = -1;  // last failing src1->type value
+static int dbg_fuse_reg_skip;             // register_node_tensors returned false
+static int dbg_fuse_prefuse_ops;          // hex_ops.size() before Phase-3 fusion
+static int dbg_fuse_rms_norm_mul;         // RMS_NORM_MUL fusions actually performed
+static int dbg_fuse_add_short, dbg_fuse_add_usecount, dbg_fuse_add_notadd;
+static int dbg_fuse_add_sametensor, dbg_fuse_add_layout, dbg_fuse_add_solve, dbg_fuse_add_pass;
+static void dbg_fuse_dump(void) {
+    // VERBOSE (LEVEL_CONT) not ALWAYS: on Android only ERROR/LEVEL_CONT reach
+    // stdout via printf, ALWAYS goes to logcat alone.
+    GGMLHEXAGON_LOG_VERBOSE("[FUSE-DBG] mm: src1_type=%d (last seen %d) src1_null=%d other=%d pass=%d | "
+                           "pair: src1_ptr=%d other=%d pass=%d | qkv: src1_ptr=%d other=%d pass=%d | "
+                           "reg_skip=%d prefuse_ops=%d rms_norm_mul=%d | "
+                           "addfold: short=%d usecount=%d notadd=%d sametensor=%d layout=%d solve=%d pass=%d",
+                           dbg_fuse_mm_src1_type, dbg_fuse_src1_type_seen, dbg_fuse_mm_src1_null,
+                           dbg_fuse_mm_other, dbg_fuse_mm_pass,
+                           dbg_fuse_pair_src1_ptr, dbg_fuse_pair_other, dbg_fuse_pair_pass,
+                           dbg_fuse_qkv_src1_ptr, dbg_fuse_qkv_other, dbg_fuse_qkv_pass,
+                           dbg_fuse_reg_skip, dbg_fuse_prefuse_ops, dbg_fuse_rms_norm_mul,
+                           dbg_fuse_add_short, dbg_fuse_add_usecount, dbg_fuse_add_notadd,
+                           dbg_fuse_add_sametensor, dbg_fuse_add_layout, dbg_fuse_add_solve,
+                           dbg_fuse_add_pass);
+}
+#endif
+
 static bool is_mergeable_mul_mat(const ggml_hexagon_session * ctx, const ggml_tensor * t) {
     GGML_UNUSED(ctx);
     if (!t || t->op != GGML_OP_MUL_MAT)   return false;
     if (ggml_get_op_params_i32(t, 1) == GGML_HINT_SRC0_IS_HADAMARD) return false;
-    if (t->src[1]->type != GGML_TYPE_F32) return false;
-    if (t->src[0]->ne[2] != 1 || t->src[0]->ne[3] != 1) return false;
-    return ggml_is_quantized(t->src[0]->type);
+    if (!t->src[1]) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_mm_src1_null++;
+#endif
+        return false;
+    }
+    if (t->src[1]->type != GGML_TYPE_F32) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_mm_src1_type++;
+        dbg_fuse_src1_type_seen = (int)t->src[1]->type;
+#endif
+        return false;
+    }
+    if (t->src[0]->ne[2] != 1 || t->src[0]->ne[3] != 1) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_mm_other++;
+#endif
+        return false;
+    }
+    if (!ggml_is_quantized(t->src[0]->type)) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_mm_other++;
+#endif
+        return false;
+    }
+#if FUSE_REJECT_DBG
+    dbg_fuse_mm_pass++;
+#endif
+    return true;
 }
 
 static bool is_mergeable_mul_mat_pair(const ggml_hexagon_session * ctx, const ggml_tensor * n1, const ggml_tensor * n2) {
@@ -2689,15 +2755,27 @@ static bool is_mergeable_mul_mat_pair(const ggml_hexagon_session * ctx, const gg
         return false;
     }
     if (n1->src[1] != n2->src[1]) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_pair_src1_ptr++;
+#endif
         return false;
     }
     if (n1->src[0]->ne[0] != n2->src[0]->ne[0] ||
         n1->src[0]->ne[1] != n2->src[0]->ne[1]) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_pair_other++;
+#endif
         return false;
     }
     if (n1->src[0]->type != n2->src[0]->type) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_pair_other++;
+#endif
         return false;
     }
+#if FUSE_REJECT_DBG
+    dbg_fuse_pair_pass++;
+#endif
     return true;
 }
 
@@ -2706,22 +2784,40 @@ static bool is_qkv_mergeable(const ggml_hexagon_session * ctx, const ggml_tensor
         return false;
     }
     if (n_q->src[1] != n_k->src[1] || n_q->src[1] != n_v->src[1]) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_qkv_src1_ptr++;
+#endif
         return false;
     }
     if (n_q->src[0]->type != n_k->src[0]->type || n_q->src[0]->type != n_v->src[0]->type) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_qkv_other++;
+#endif
         return false;
     }
     if (n_k->src[0]->ne[0] != n_v->src[0]->ne[0] ||
         n_k->src[0]->ne[1] != n_v->src[0]->ne[1]) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_qkv_other++;
+#endif
         return false;
     }
     if (n_q->src[0]->ne[0] != n_k->src[0]->ne[0]) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_qkv_other++;
+#endif
         return false;
     }
     // Verify all three outputs share the same sequence/batch dimension (ne[1])
     if (n_q->ne[1] != n_k->ne[1] || n_q->ne[1] != n_v->ne[1]) {
+#if FUSE_REJECT_DBG
+        dbg_fuse_qkv_other++;
+#endif
         return false;
     }
+#if FUSE_REJECT_DBG
+    dbg_fuse_qkv_pass++;
+#endif
     return true;
 }
 
@@ -5674,6 +5770,9 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 if (node->op == GGML_OP_MUL_MAT &&
                     ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
                     if (!register_node_tensors(node, &op)) {
+#if FUSE_REJECT_DBG
+                        dbg_fuse_reg_skip++;
+#endif
                         continue;
                     }
                     hex_ops.push_back(op);
@@ -5730,6 +5829,9 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                     }
                 } else if (ggmlhexagon_uses_opnode_views(node)) {
                     if (!register_node_tensors(node, &op)) {
+#if FUSE_REJECT_DBG
+                        dbg_fuse_reg_skip++;
+#endif
                         continue;
                     }
                     hex_ops.push_back(op);
@@ -5753,6 +5855,9 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                     }
                 }
                 if (!register_node_tensors(node, &op)) {
+#if FUSE_REJECT_DBG
+                    dbg_fuse_reg_skip++;
+#endif
                     continue;
                 }
                 hex_ops.push_back(op);
@@ -5833,6 +5938,9 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
     t_p2 = t_start; t_start = ggml_time_us(); ctx->cum_p2_us += t_start - t_p2;
 
     // ---- Phase 3: op fusion ----
+#if FUSE_REJECT_DBG
+    dbg_fuse_prefuse_ops = (int)hex_ops.size();
+#endif
     // Supported fusions:
     //   RMS_NORM + MUL      -> HTP_OP_RMS_NORM_MUL
     //   RMS_NORM + MUL + ADD-> HTP_OP_RMS_NORM_MUL_ADD (post-norm residual)
@@ -5920,7 +6028,15 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                         memcpy(op.kernel_params, &tk, sizeof(tk));
                         fused = true;
                         // fold a trailing residual add: dst = rms_norm(x) * w + r
-                        if (i + 2 < hex_ops.size() && src_use_count[tensor_src[op.dst_idx[0]]] == 1) {
+                        if (i + 2 >= hex_ops.size()) {
+#if FUSE_REJECT_DBG
+                            dbg_fuse_add_short++;
+#endif
+                        } else if (src_use_count[tensor_src[op.dst_idx[0]]] != 1) {
+#if FUSE_REJECT_DBG
+                            dbg_fuse_add_usecount++;
+#endif
+                        } else {
                             const hex_op_desc & add = hex_ops[i + 2];
                             int32_t r_idx = -1;
                             if (add.opcode == GGML_OP_ADD && add.dst_idx[0] >= 0) {
@@ -5929,9 +6045,34 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                                 } else if (same_tensor(add.src_idx[1], op.dst_idx[0])) {
                                     r_idx = add.src_idx[0];
                                 }
+#if FUSE_REJECT_DBG
+                                else { dbg_fuse_add_sametensor++; }
+#endif
                             }
+#if FUSE_REJECT_DBG
+                            else { dbg_fuse_add_notadd++; }
+#endif
                             const ggml_tensor * r = (r_idx >= 0) ? tensor_src[r_idx] : nullptr;
-                            if (r_idx >= 0 && r && ggml_are_same_layout(t_in, r)) {
+                            // Not ggml_are_same_layout: F16 lowering rewrites a
+                            // registered copy's type to F16 and halves nb, so a
+                            // lowered registration and a raw one disagree there
+                            // while describing the same logical elementwise
+                            // layout (that asymmetry alone killed every residual
+                            // fold). Compare element counts and dtype-normalized
+                            // strides; whether the fused kernel accepts a mixed
+                            // storage format is left to the kparams solve below.
+                            bool same_layout = false;
+                            if (r_idx >= 0 && r) {
+                                const size_t ea = ggml_type_size(t_in->type);
+                                const size_t eb = ggml_type_size(r->type);
+                                same_layout = ea > 0 && eb > 0;
+                                for (int d = 0; d < GGML_MAX_DIMS && same_layout; d++) {
+                                    if (t_in->ne[d] != r->ne[d] || t_in->nb[d] * eb != r->nb[d] * ea) {
+                                        same_layout = false;
+                                    }
+                                }
+                            }
+                            if (r_idx >= 0 && r && same_layout) {
                                 struct htp_unary_kernel_params tk2;
                                 if (htp_kparams_solve_rms_norm_mul_add(ctx, t_in, t_w, r,
                                         tensor_src[add.dst_idx[0]], &tk2)) {
@@ -5940,14 +6081,26 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                                     op.dst_idx[0] = add.dst_idx[0];
                                     memcpy(op.kernel_params, &tk2, sizeof(tk2));
                                     consumed = 3;
+#if FUSE_REJECT_DBG
+                                    dbg_fuse_add_pass++;
+#endif
                                 }
+#if FUSE_REJECT_DBG
+                                else { dbg_fuse_add_solve++; }
+#endif
                             }
+#if FUSE_REJECT_DBG
+                            else { dbg_fuse_add_layout++; }
+#endif
                         }
                     }
                     if (fused) {
                         fused_ops.push_back(op);
                         i += consumed - 1;
                         n_rms_norm_mul++;
+#if FUSE_REJECT_DBG
+                        dbg_fuse_rms_norm_mul++;
+#endif
                         continue;
                     }
                 }
@@ -6263,6 +6416,9 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                                     n_mm_add_skip_use_count, n_mm_add_skip_not_adjacent, n_mm_add_skip_vtcm);
         }
     }  // end if (!cache_hit) for Phase 3
+#if FUSE_REJECT_DBG
+    dbg_fuse_dump();
+#endif
 
     n_ops = (uint32_t)hex_ops.size();
 
