@@ -146,6 +146,10 @@ int    opt_optrace     = 0;
 int    opt_oppoll      = 0;
 int    opt_opfusion    = 1;
 int    opt_oplower     = 1;   // lower internal F32 ops to F16 (0: off, 1: on)
+// fastrpc keeps activations in a host-MAPPED mempool, so is_host() is true even
+// for pure internal activations the CPU never reads. Candidate roots are gated
+// on "not INPUT/OUTPUT/PARAM + DSP-produced" instead (see htp_lower_is_root_candidate).
+int    opt_lower_hostbuf = 1;
 int    opt_rt_repack   = 1;   // runtime repacking: 0 = disabled, 1 = quantized only, 2 = always
 // End global vars
 
@@ -1160,6 +1164,10 @@ static void ggmlhexagon_load_cfg() {
     hexagoncfg_instance.get_intvalue("cdsp", "dsp_cache_trace_bit1", g_hexagon_appcfg.dsp_cache_trace_bit1, 0);
     hexagoncfg_instance.get_intvalue("cdsp", "enable_graph_optimize", g_hexagon_appcfg.enable_graph_optimize, 1);
     hexagoncfg_instance.get_intvalue("cdsp", "enable_graph_cache", g_hexagon_appcfg.enable_graph_cache, 1);
+    // F16 activation lowering is wired but off by default: with it on, Phase-3
+    // fusion drops 726 -> 831 ops and ggml_htp_execute_batch returns 0x8000040d.
+    // Flip to 1 once both are fixed.
+    hexagoncfg_instance.get_intvalue("cdsp", "oplower", opt_oplower, 0);
     hexagoncfg_instance.get_floatvalue("cdsp", "mirror_threshold", g_hexagon_appcfg.mirror_threshold, 0.9f);
     hexagoncfg_instance.get_stringvalue("cdsp", "enabled_ops", g_hexagon_appcfg.enabled_ops, "");
     hexagoncfg_instance.get_stringvalue("cdsp", "disabled_ops", g_hexagon_appcfg.disabled_ops, "none");
@@ -5502,32 +5510,22 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
             return result;
         }
 
-        // F16 activation lowering - BLOCKED, kept as a documented no-op.
+        // F16 activation lowering: tag internal F32 activation roots so kernels
+        // store them as F16 (dspqueue reports saved=1.079 GB/batch). The tag
+        // analysis re-solves kparams and is expensive, so it runs only when the
+        // graph descriptors are rebuilt (cache miss) - matching dspqueue.
         //
-        // Goal (mirrors dspqueue's htp_lower_graph, which reports
-        // saved=1.079 GB/batch): tag internal F32 activation roots so kernels
-        // store them as F16. The tag analysis re-solves kparams and is
-        // expensive, so it must run only when the graph descriptors are
-        // rebuilt (cache miss) - matching dspqueue.
+        // Candidate roots: DSP-produced + F32 + not INPUT/OUTPUT/PARAM + not a
+        // weight. htp_lower_is_root_candidate additionally rejects host-mapped
+        // buffers, which on fastrpc would reject every activation (the mempool
+        // is host-MAPPED even though the CPU never reads internal activations),
+        // so opt_lower_hostbuf relaxes that one condition.
         //
-        // Two blockers found 2026-12-03:
-        // 1. htp_lower_is_root_candidate gates on
-        //    !ggml_backend_buffer_is_host(buffer), a proxy for "the CPU never
-        //    touches these bytes" that matches dspqueue's non-host activation
-        //    buffer. fastrpc keeps activations in the main mempool buffer
-        //    (is_host=true so ggml writes tensor->data directly), so the gate
-        //    rejects every activation and the pass is a no-op.
-        // 2. Re-homing the candidate roots to a non-host dummy buffer around
-        //    the call made the pass tag tensors, but the batch then failed at
-        //    the DSP boundary (ggml_htp_execute_batch 0x8000040d) and the
-        //    fusion outcome shifted (726 -> 831 ops/batch): the lowered dummy
-        //    views that htp_lower_opnode swaps into node.inputs[] change the
-        //    data-pointer identity that Phase-3 fusion adjacency keys on.
-        //
-        // Enabling this needs a scoped integration (descriptor + kparams +
-        // fusion identity + the candidate gate), not a call-site patch.
-        // htp_lower_reset_graph/htp_lower_graph stay linked and unused below.
-        if (0 && !cache_hit) {
+        // Phase-3 fusion identity goes through htp_tensor_data_ptr, which is
+        // derivation-independent across raw / collapse_rows / lower_f16
+        // registrations - without it the lowered dummy views break adjacency
+        // (observed as 726 -> 831 ops/batch).
+        if (!cache_hit) {
             std::vector<htp_opnode> lower_nodes;
             lower_nodes.reserve(supported_nodes.size());
             for (auto * node : supported_nodes) {

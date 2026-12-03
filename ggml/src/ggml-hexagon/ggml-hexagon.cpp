@@ -154,6 +154,7 @@ int    opt_optrace   = 0;    // trace buffer size per thread (0 means default)
 int    opt_oppoll    = 0;    // polling for batch completions
 int    opt_opfusion  = 1;    // enable/disable op fusion
 int    opt_oplower   = 1;    // lower internal F32 ops to F16 (0: off, 1: on)
+int    opt_lower_hostbuf = 0;  // allow F16 lowering on host-mapped activation buffers
 int    opt_rt_repack = 1;    // runtime repacking: 0 = disabled, 1 = all tileable weights (default)
 
 static std::regex* opt_opfilter = NULL; // regex of ops to not claim
