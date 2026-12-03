@@ -460,6 +460,36 @@ static inline enum htp_op_code ggmlhexagon_solve_kparams(
     if (opcode == HTP_OP_INVALID) {
         return HTP_OP_INVALID;
     }
+    // Binary ops (htp_kparams_solve_binary) solve against the tensors they are
+    // handed, while Phase 8 ships the lowered (F16) descriptor for tagged
+    // activations. Solving on the raw F32 view therefore yields elem_size=4
+    // against an F16 descriptor and execute_op_binary walks off the end of the
+    // row. Lower the views first so the solve matches the descriptor - the same
+    // workaround the matmul precompute already uses. Identity when untagged.
+    if (ggml_hexagon_tensor_is_lowered_f16(node)) {
+        ggml_tensor src_l[GGML_MAX_SRC];
+        ggml_tensor n = htp_tensor_lower_f16(node);
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (node->src[i] && ggml_hexagon_tensor_is_lowered_f16(node->src[i])) {
+                src_l[i] = htp_tensor_lower_f16(node->src[i]);
+                n.src[i] = &src_l[i];
+            }
+        }
+        return htp_kparams_solve(sess, &n, kparams) ? opcode : HTP_OP_INVALID;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (node->src[i] && ggml_hexagon_tensor_is_lowered_f16(node->src[i])) {
+            ggml_tensor src_l[GGML_MAX_SRC];
+            ggml_tensor n = *node;
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                if (node->src[j] && ggml_hexagon_tensor_is_lowered_f16(node->src[j])) {
+                    src_l[j] = htp_tensor_lower_f16(node->src[j]);
+                    n.src[j] = &src_l[j];
+                }
+            }
+            return htp_kparams_solve(sess, &n, kparams) ? opcode : HTP_OP_INVALID;
+        }
+    }
     return htp_kparams_solve(sess, node, kparams) ? opcode : HTP_OP_INVALID;
 }
 
@@ -1164,10 +1194,9 @@ static void ggmlhexagon_load_cfg() {
     hexagoncfg_instance.get_intvalue("cdsp", "dsp_cache_trace_bit1", g_hexagon_appcfg.dsp_cache_trace_bit1, 0);
     hexagoncfg_instance.get_intvalue("cdsp", "enable_graph_optimize", g_hexagon_appcfg.enable_graph_optimize, 1);
     hexagoncfg_instance.get_intvalue("cdsp", "enable_graph_cache", g_hexagon_appcfg.enable_graph_cache, 1);
-    // F16 activation lowering is wired but off by default: with it on, Phase-3
-    // fusion drops 726 -> 831 ops and ggml_htp_execute_batch returns 0x8000040d.
-    // Flip to 1 once both are fixed.
-    hexagoncfg_instance.get_intvalue("cdsp", "oplower", opt_oplower, 0);
+    // F16 activation lowering: on by default. Measured +31% pp1024 and +0.7%
+    // tg128 on gemma4-e2b (activations are 1 row in decode, so TG is immune).
+    hexagoncfg_instance.get_intvalue("cdsp", "oplower", opt_oplower, 1);
     hexagoncfg_instance.get_floatvalue("cdsp", "mirror_threshold", g_hexagon_appcfg.mirror_threshold, 0.9f);
     hexagoncfg_instance.get_stringvalue("cdsp", "enabled_ops", g_hexagon_appcfg.enabled_ops, "");
     hexagoncfg_instance.get_stringvalue("cdsp", "disabled_ops", g_hexagon_appcfg.disabled_ops, "none");
@@ -2698,6 +2727,11 @@ static int dbg_fuse_rms_norm_mul;         // RMS_NORM_MUL fusions actually perfo
 static int dbg_fuse_add_short, dbg_fuse_add_usecount, dbg_fuse_add_notadd;
 static int dbg_fuse_add_sametensor, dbg_fuse_add_layout, dbg_fuse_add_solve, dbg_fuse_add_pass;
 static void dbg_fuse_dump(void) {
+    // Print once per process: the counters are cumulative and per-call dumps
+    // flood the log during decode.
+    static bool dumped = false;
+    if (dumped) return;
+    dumped = true;
     // VERBOSE (LEVEL_CONT) not ALWAYS: on Android only ERROR/LEVEL_CONT reach
     // stdout via printf, ALWAYS goes to logcat alone.
     GGMLHEXAGON_LOG_VERBOSE("[FUSE-DBG] mm: src1_type=%d (last seen %d) src1_null=%d other=%d pass=%d | "
