@@ -526,6 +526,8 @@ struct hexagon_appcfg_t {
                                 //     dsts still consumed by a later op in the same batch (pure
                                 //     intermediates). Requires bit 2. Mirrored dsts (flags&0x1)
                                 //     and final outputs always flush.
+                                //   bit 5 (0x20): skip activation dcinva entirely (kernel DMA
+                                //     src/dst_bypass makes op-to-op reads DRAM-coherent)
     int dsp_cache_trace_bit0;   // NPU-side bit 0 (first-touch weight) trace enable
                                 //   0=off (production)
                                 //   1=emit one [NPU-CACHE-TRACE-BIT0] log line per bit 0 decision
@@ -1409,7 +1411,7 @@ static void ggmlhexagon_check_valid_appcfg() {
         g_hexagon_appcfg.dump_diag_info = 0;
     }
 
-    if (g_hexagon_appcfg.dsp_cache_mode < 0 || g_hexagon_appcfg.dsp_cache_mode > 15) {
+    if (g_hexagon_appcfg.dsp_cache_mode < 0 || g_hexagon_appcfg.dsp_cache_mode > 63) {
         GGMLHEXAGON_LOG_WARN("invalid dsp_cache_mode %d, reset to 5", g_hexagon_appcfg.dsp_cache_mode);
         g_hexagon_appcfg.dsp_cache_mode = 5;
     }
@@ -2532,6 +2534,7 @@ static int ggmlhexagon_init_dsp(ggml_hexagon_session * ctx) {
         // special mode (no IDL change). batch_offset = packed payload, batch_size = mode tag.
         // Payload bit layout (low bits are dsp_cache_mode):
         //   bits  0..3 : dsp_cache_mode (first-touch weight / prior-dst skip / bulk dst flush / selective bulk flush)
+        //   bit   5    : skip activation dcinva (kernel DMA src/dst_bypass makes op-to-op reads DRAM-coherent)
         //   bits  8..11: power_mode (HTP_POWER_MODE_*, see dsp-ctx.h power_mode)
         //   bit  12    : power_mode valid (set when bits 8..11 carry a power_mode)
         //   bit  16    : dsp_cache_trace_bit0 (1 = emit [NPU-CACHE-TRACE-BIT0] per bit 0 decision)
@@ -2543,7 +2546,7 @@ static int ggmlhexagon_init_dsp(ggml_hexagon_session * ctx) {
         // mempool registered first it returns AEE_EBADPARM (0x8000040e) and
         // the bitmask is silently dropped.
         {
-            const uint32_t mode_bits    = (uint32_t)g_hexagon_appcfg.dsp_cache_mode & 0xFu;
+            const uint32_t mode_bits    = (uint32_t)g_hexagon_appcfg.dsp_cache_mode & 0x2Fu;
             const uint32_t power_bits   = (((uint32_t)g_hexagon_appcfg.power_mode & 0xFu) << 8) | 0x1000u;
             const uint32_t trace_bit0   = (g_hexagon_appcfg.dsp_cache_trace_bit0 ? 0x10000u : 0u);
             const uint32_t trace_bit1   = (g_hexagon_appcfg.dsp_cache_trace_bit1 ? 0x20000u : 0u);
@@ -2708,7 +2711,7 @@ static bool ggml_hexagon_matmul_is_hmx_eligible(
 // Phase-3 fusion drops 726 -> 831 ops once lowering is on; these record which
 // condition of the mergeability predicates actually rejects. #if 0 out once
 // settled (keep the code, per the project rule).
-#define FUSE_REJECT_DBG 1
+#define FUSE_REJECT_DBG 0
 #if FUSE_REJECT_DBG
 static int dbg_fuse_mm_src1_type;    // is_mergeable_mul_mat: src1->type != F32
 static int dbg_fuse_mm_src1_null;    // is_mergeable_mul_mat: src1 missing
@@ -5676,7 +5679,8 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
     // Fallback repack pass: normally runs at graph_optimize (reserve time) so
     // the one-time cost stays out of the first prompt-eval window. Still needed
     // when graph_optimize is disabled or graph_compute runs without a scheduler.
-    {
+    // On cache hit the weights are already tiled (HTP_TENSOR_TILED), so skip the scan.
+    if (!cache_hit) {
         const int64_t ts = ggml_time_us();
         ggmlhexagon_repack_graph_weights(ctx, cgraph);
         ctx->cum_p2_repack_us += ggml_time_us() - ts;
@@ -6995,7 +6999,7 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
     // If a model was unloaded since last batch, reset NPU first-touch weight
     // tracking so new weights at reused mempool addresses get properly invalidated.
     if (ctx->dsp_need_weight_inval_reset) {
-        const uint32_t mode_bits  = (uint32_t)g_hexagon_appcfg.dsp_cache_mode & 0xFu;
+        const uint32_t mode_bits  = (uint32_t)g_hexagon_appcfg.dsp_cache_mode & 0x2Fu;
         const uint32_t trace_bit0 = (g_hexagon_appcfg.dsp_cache_trace_bit0 ? 0x10000u : 0u);
         const uint32_t trace_bit1 = (g_hexagon_appcfg.dsp_cache_trace_bit1 ? 0x20000u : 0u);
         const uint32_t reset_bit  = 0x10u;

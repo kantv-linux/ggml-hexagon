@@ -71,9 +71,12 @@ atomic_uint htp_thread_count = 0;
                 }                                                                               \
             }                                                                                   \
         } else {                                                                                \
-            /* Activation tensor: bit 1 check */                                                \
-            if ((g_dsp_ctx->dsp_cache_mode & 0x2) &&                                            \
-                prior_dst_contains_src((tensor_idx), (dt_ptr)->data, (dt_ptr)->data_len)) {     \
+            /* Activation tensor: bit 5 skips all activation dcinva (kernel DMA                \
+             * uses src/dst_bypass, op-to-op reads are DRAM-coherent); bit 1                  \
+             * skips only for prior-dst ranges within a cache line. */                          \
+            if ((g_dsp_ctx->dsp_cache_mode & 0x20) ||                                           \
+                ((g_dsp_ctx->dsp_cache_mode & 0x2) &&                                           \
+                 prior_dst_contains_src((tensor_idx), (dt_ptr)->data, (dt_ptr)->data_len))) {   \
                 if (g_dsp_ctx->dsp_cache_trace_bit1) {                                          \
                     GGMLHEXAGON_LOG_INFO("[DSP-CACHE-TRACE-BIT1] op=%u src=%d SKIP ptr=%p len=0x%x (cache_mode=0x%x)",              \
                                          (op_i), (int)(src_idx), (dt_ptr)->data, (dt_ptr)->data_len, g_dsp_ctx->dsp_cache_mode);    \
@@ -483,18 +486,24 @@ static inline void bulk_flush_reset_all(void) {
     g_dsp_ctx->bulk_flush_count = 0;
 }
 
-/* Insertion sort (small N typical for batch dst list: 30-50 dsts).
+/* Shell sort (Knuth gap sequence). Insertion sort is O(n^2) which hurts
+ * at n=726 (one dst per op); shell sort is O(n^1.3) with no extra memory.
  * Avoids libc qsort dependency and works on 32-bit pointers. */
 static inline void bulk_flush_sort(void) {
-    for (int i = 1; i < g_dsp_ctx->bulk_flush_count; i++) {
-        dsp_dst_range_t cur = g_dsp_ctx->bulk_flush_ranges[i];
-        int j = i - 1;
-        while (j >= 0 &&
-               (uintptr_t)g_dsp_ctx->bulk_flush_ranges[j].base > (uintptr_t)cur.base) {
-            g_dsp_ctx->bulk_flush_ranges[j + 1] = g_dsp_ctx->bulk_flush_ranges[j];
-            j--;
+    const int n = g_dsp_ctx->bulk_flush_count;
+    int gap = 1;
+    while (gap < n / 3) gap = 3 * gap + 1;
+    for (; gap >= 1; gap /= 3) {
+        for (int i = gap; i < n; i++) {
+            dsp_dst_range_t cur = g_dsp_ctx->bulk_flush_ranges[i];
+            int j = i;
+            while (j >= gap &&
+                   (uintptr_t)g_dsp_ctx->bulk_flush_ranges[j - gap].base > (uintptr_t)cur.base) {
+                g_dsp_ctx->bulk_flush_ranges[j] = g_dsp_ctx->bulk_flush_ranges[j - gap];
+                j -= gap;
+            }
+            g_dsp_ctx->bulk_flush_ranges[j] = cur;
         }
-        g_dsp_ctx->bulk_flush_ranges[j + 1] = cur;
     }
 }
 
@@ -2166,7 +2175,7 @@ AEEResult ggml_htp_execute_batch(remote_handle64 h, uint32_t batch_offset, uint3
      *               so new model weights at reused mempool addresses get properly
      *               invalidated after model unload/reload. */
     if (batch_size == 0xFFFC) {
-        g_dsp_ctx->dsp_cache_mode = batch_offset & 0xFu;
+        g_dsp_ctx->dsp_cache_mode = batch_offset & 0x2Fu;
         g_dsp_ctx->dsp_cache_trace_bit0 = (batch_offset >> 16) & 0x1u;
         g_dsp_ctx->dsp_cache_trace_bit1 = (batch_offset >> 17) & 0x1u;
         if (batch_offset & 0x10u) {
