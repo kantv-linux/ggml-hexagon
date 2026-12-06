@@ -134,6 +134,7 @@ size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;
 size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024;
 size_t opt_mbuf_total  = 0;
 int    opt_mm_select   = 3;   // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+int    opt_mm_fwht     = 1;   // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
 int    opt_fa_select   = 2;   // 2 = HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_li_select   = 2;   // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
 int    opt_fa_split    = 1;   // 1 = head-split + team-split (default), 0 = off
@@ -514,6 +515,7 @@ struct hexagon_appcfg_t {
                                 //     bit 2 (0x4): MUL_MAT + ADD (bias fusion)
     int fa_select;              // flash attention: 2=HMX->HVX->CPU, 1=HVX->CPU, 0=CPU (default 2)
     int mm_select;              // matmul: 3=W8A8 HMX->FP16 HMX->HVX->CPU, 2=FP16 HMX->HVX, 1=HVX->CPU, 0=CPU (default 3)
+    int mm_fwht;                // online block-32 FWHT in W8A8 HMX matmul: 0=off, 1=auto (default), 2=always
     int li_select;              // lightning indexer: 2=HMX->HVX, 1=HVX, 0=CPU (default 2)
     int gdn_select;             // gated delta net: 1=HVX (default), 2=HMX->HVX (known-broken), 0=CPU
     int ssm_select;             // ssm scan: 2=HMX->HVX (default), 1=HVX, 0=CPU (unsupported)
@@ -580,6 +582,7 @@ static struct hexagon_appcfg_t g_hexagon_appcfg = {
         .enable_opfusion        = 1,
         .fa_select              = 2,
         .mm_select              = 3,
+        .mm_fwht                = 1,
         .li_select              = 2,
         .gdn_select             = 1,
         .ssm_select             = 2,
@@ -1189,6 +1192,7 @@ static void ggmlhexagon_load_cfg() {
     hexagoncfg_instance.get_intvalue("cdsp", "enable_opfusion", g_hexagon_appcfg.enable_opfusion, 1);
     hexagoncfg_instance.get_intvalue("cdsp", "fa_select", g_hexagon_appcfg.fa_select, 2);
     hexagoncfg_instance.get_intvalue("cdsp", "mm_select", g_hexagon_appcfg.mm_select, 3);
+    hexagoncfg_instance.get_intvalue("cdsp", "mm_fwht", g_hexagon_appcfg.mm_fwht, 1);
     hexagoncfg_instance.get_intvalue("cdsp", "li_select", g_hexagon_appcfg.li_select, 2);
     hexagoncfg_instance.get_intvalue("cdsp", "gdn_select", g_hexagon_appcfg.gdn_select, 1);
     hexagoncfg_instance.get_intvalue("cdsp", "ssm_select", g_hexagon_appcfg.ssm_select, 2);
@@ -1232,6 +1236,18 @@ static void ggmlhexagon_load_cfg() {
     // unless a cfg key is added later.
     opt_fa_select = g_hexagon_appcfg.fa_select;
     opt_mm_select = g_hexagon_appcfg.mm_select;
+
+    {
+        const char * str_mm_fwht = getenv("GGML_HEXAGON_MM_FWHT");
+        if (str_mm_fwht && str_mm_fwht[0]) {
+            g_hexagon_appcfg.mm_fwht = atoi(str_mm_fwht);
+        }
+        if (g_hexagon_appcfg.mm_fwht < 0 || g_hexagon_appcfg.mm_fwht > 2) {
+            GGMLHEXAGON_LOG_WARN("invalid mm_fwht %d, reset to 1", g_hexagon_appcfg.mm_fwht);
+            g_hexagon_appcfg.mm_fwht = 1;
+        }
+    }
+    opt_mm_fwht = g_hexagon_appcfg.mm_fwht;
 
     {
         const char * str_gdn_select = getenv("GGML_HEXAGON_GDN_SELECT");
@@ -1584,7 +1600,8 @@ static inline bool ggml_hexagon_is_repack_type(enum ggml_type type) {
            type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q4_K ||
            type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
            type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q2_K ||
-           type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0;
+           type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0 ||
+           type == GGML_TYPE_F8_E4M3;
 }
 
 // Some weight types are stored in a different format than their logical ggml
@@ -2997,7 +3014,7 @@ finalize:
     // weight superblock rescale), so n_groups must come from the selected kernel:
     // hardwiring 1 here garbled every W8A8 NX matmul with K > 2048.
     {
-        const uint32_t hmx_n_groups = htp_mm_kernel_is_hmx_int(kparams->kernel_type)
+        const uint32_t hmx_n_groups = htp_mm_kernel_is_hmx_w8a8(kparams->kernel_type)
             ? (((uint32_t) ne00_padded + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP)
             : 1u;
         const uint32_t n_k_tiles    = (ne10 > 0) ? ((uint32_t) ne10 / 32u) : 1u;
@@ -3078,14 +3095,14 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     // Mirror htp-kparams.cpp: prefer INT-HMX (W8A8) for tiled quantized weights
     // when opt_mm_select >= 3. The chunk solver must be told which kernel runs
     // (it changes the m alignment), so it is called with the selected type.
-    const uint32_t min_k          = htp_int_hmx_min_k(wtype);
+    const uint32_t min_k          = htp_hmx_w8a8_min_k(wtype);
     const bool     allow_w8a8     = (opt_mm_select >= 3) &&
                                     (!dst || ggml_prec_get_acc(dst) != GGML_PREC_F32);
-    const bool     use_int_hmx    = is_tiled_w && htp_is_int_hmx_weight_type(wtype) && allow_w8a8 &&
+    const bool     use_int_hmx    = is_tiled_w && htp_is_hmx_w8a8_weight_type(wtype) && allow_w8a8 &&
                                     ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0;
     const int      solve_ktype    = use_int_hmx
         ? (is_batched ? (int) HTP_MM_KERNEL_HMX_W8A8_BATCHED : (int) HTP_MM_KERNEL_HMX_W8A8_2D)
-        : (is_batched ? (int) HTP_MM_KERNEL_HMX_BATCHED     : (int) HTP_MM_KERNEL_HMX_2D);
+        : (is_batched ? (int) HTP_MM_KERNEL_HMX_F16_BATCHED : (int) HTP_MM_KERNEL_HMX_F16_2D);
 
     if (is_batched_val && wtype == GGML_TYPE_F16 && group_size > 1) {
         // Try grouped path first
@@ -3109,7 +3126,25 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     }
 
     kparams->n_hmx              = 1;
-    kparams->pipeline           = pipeline ? 1 : 0;
+    {
+        uint8_t flags = 0;
+        if (pipeline) {
+            flags |= HTP_MM_FLAG_PIPELINE;
+        }
+        if (htp_mm_kernel_is_hmx_w8a8(solve_ktype)) {
+            const struct ggml_tensor * a = (src1 && src1->view_src) ? src1->view_src : src1;
+            const bool use_fwht = (opt_mm_fwht >= 2) ||
+                (opt_mm_fwht == 1 && !htp_is_hadamard(src1) && !htp_is_hadamard(a) &&
+                 (wtype == GGML_TYPE_Q6_K || wtype == GGML_TYPE_Q8_0 || wtype == GGML_TYPE_F8_E4M3));
+            if (use_fwht) {
+                flags |= HTP_MM_FLAG_FWHT;
+            }
+        }
+        if (use_grouped) {
+            flags |= HTP_MM_FLAG_GROUPED;
+        }
+        kparams->flags = flags;
+    }
     kparams->m_chunk            = (int32_t) m_chunk;
     kparams->n_chunk            = (int32_t) n_chunk;
     kparams->n_hvx          = n_hvx;
@@ -3127,7 +3162,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     kparams->vtcm_bias_size     = (int32_t) src2_size;
     // K superblocks (INT-HMX splits K into 2048-element groups; FP16 HMX uses 1)
     // + K-tile count; the kernel's tile loop fastdivs through these.
-    const uint32_t hmx_n_groups = htp_mm_kernel_is_hmx_int(solve_ktype)
+    const uint32_t hmx_n_groups = htp_mm_kernel_is_hmx_w8a8(solve_ktype)
         ? (((uint32_t) ne00_padded + HTP_MM_HMX_W8A8_KGROUP - 1u) / HTP_MM_HMX_W8A8_KGROUP)
         : 1u;
     const uint32_t n_k_tiles    = std::max(1u, (uint32_t) ne00_padded / 32u);
@@ -3135,7 +3170,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     kparams->div_hmx_n_groups   = init_fastdiv_values(hmx_n_groups);
     kparams->div_n_k_tiles      = init_fastdiv_values(n_k_tiles);
 
-    kparams->kernel_type = use_grouped ? (uint8_t) HTP_MM_KERNEL_HMX_BATCHED : (uint8_t) solve_ktype;
+    kparams->kernel_type = use_grouped ? (uint8_t) HTP_MM_KERNEL_HMX_F16_BATCHED : (uint8_t) solve_ktype;
     GGMLHEXAGON_LOG_DEBUG("wtype=%d k=%lld n=%lld m=%lld pip=%d mc=%d nc=%d act=%d vtcm=%d nt=%d",
             (int) wtype, (long long) src0->ne[0], (long long) src0->ne[1], (long long) ne11,
             (int) pipeline, kparams->m_chunk, kparams->n_chunk, kparams->n_act_hvx,
@@ -3387,7 +3422,7 @@ static void ggml_hexagon_precompute_mm_params(
     // Raw quantized weights (views over tables, heap mirrors) are not in the
     // tile layout the kernels expect; mirror htp-kparams.cpp which leaves them
     // UNSUPPORTED so the op falls back to CPU.
-    if (ggml_is_quantized((ggml_type) wtype) && !ggml_hexagon_weight_tiles_in_pool(ctx, src0)) {
+    if (htp_is_quantized_weight_type((enum ggml_type) wtype) && !ggml_hexagon_weight_tiles_in_pool(ctx, src0)) {
         kparams->kernel_type = HTP_MM_KERNEL_UNSUPPORTED;
         return;
     }
@@ -3580,6 +3615,7 @@ static bool ggmlhexagon_supported_mul_mat(const struct ggml_tensor * dst,
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q2_K:
+        case GGML_TYPE_F8_E4M3:
         {
             if (src0->ne[0] % ggml_blck_size(src0->type)) {
                 return false;
@@ -4593,6 +4629,11 @@ static bool hexagon_validate_dsv4_hc_post(ggml_hexagon_session * ctx, const ggml
     return ggmlhexagon_solve_kparams(ctx, op, &kparams) != HTP_OP_INVALID;
 }
 
+static bool hexagon_validate_dsv4_hc_comb(ggml_hexagon_session * ctx, const ggml_tensor * op) {
+    struct htp_dsv4_hc_comb_kernel_params kparams;
+    return ggmlhexagon_solve_kparams(ctx, op, &kparams) != HTP_OP_INVALID;
+}
+
 static bool hexagon_validate_lightning_indexer(ggml_hexagon_session * ctx, const ggml_tensor * op) {
     struct htp_lid_kernel_params kparams;
     return ggmlhexagon_solve_kparams(ctx, op, &kparams) != HTP_OP_INVALID;
@@ -4678,6 +4719,7 @@ static void init_op_validators(void) {
     s_op_validators[GGML_OP_TOP_K_MASK]     = hexagon_validate_top_k_mask;
     s_op_validators[GGML_OP_DSV4_HC_PRE]    = hexagon_validate_dsv4_hc_pre;
     s_op_validators[GGML_OP_DSV4_HC_POST]   = hexagon_validate_dsv4_hc_post;
+    s_op_validators[GGML_OP_DSV4_HC_COMB]   = hexagon_validate_dsv4_hc_comb;
     s_op_validators[GGML_OP_LIGHTNING_INDEXER] = hexagon_validate_lightning_indexer;
     s_op_validators[GGML_OP_SSM_SCAN]          = hexagon_validate_ssm_scan;
     s_op_validators[GGML_OP_TIMESTEP_EMBEDDING] = hexagon_validate_timestep_embedding;
@@ -5147,7 +5189,8 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q2_K: {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_F8_E4M3: {
             size_t repacked = ggml_hexagon_repacked_size(tensor->type, tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]);
             size_t raw      = ggml_nbytes(tensor);
             return repacked > raw ? repacked : raw;
@@ -6059,8 +6102,12 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                     const ggml_tensor * t_out = tensor_src[next.dst_idx[0]];
                     size_t consumed = 2;
                     bool  fused     = false;
+                    htp_opnode rn_tmp(HTP_OP_RMS_NORM_MUL);
+                    rn_tmp.inputs  = { t_in, t_w };
+                    rn_tmp.outputs = { t_out };
                     if (op.src_idx[0] >= 0 && next.src_idx[1] >= 0 && next.dst_idx[0] >= 0 &&
-                        htp_kparams_solve_rms_norm_mul(ctx, t_in, t_w, t_out, &tk)) {
+                        htp_kparams_solve(ctx, rn_tmp)) {
+                        memcpy(&tk, rn_tmp.kernel_params, sizeof(tk));
                         op.htp_opcode = HTP_OP_RMS_NORM_MUL;
                         op.src_idx[1] = next.src_idx[1];
                         op.dst_idx[0] = next.dst_idx[0];
@@ -6113,8 +6160,11 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                             }
                             if (r_idx >= 0 && r && same_layout) {
                                 struct htp_unary_kernel_params tk2;
-                                if (htp_kparams_solve_rms_norm_mul_add(ctx, t_in, t_w, r,
-                                        tensor_src[add.dst_idx[0]], &tk2)) {
+                                htp_opnode rnm_tmp(HTP_OP_RMS_NORM_MUL_ADD);
+                                rnm_tmp.inputs  = { t_in, t_w, r };
+                                rnm_tmp.outputs = { tensor_src[add.dst_idx[0]] };
+                                if (htp_kparams_solve(ctx, rnm_tmp)) {
+                                    memcpy(&tk2, rnm_tmp.kernel_params, sizeof(tk2));
                                     op.htp_opcode = HTP_OP_RMS_NORM_MUL_ADD;
                                     op.src_idx[2] = r_idx;
                                     op.dst_idx[0] = add.dst_idx[0];
@@ -6320,8 +6370,14 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                                             const ggml_tensor x_c = collapse ? htp_tensor_collapse_rows(act) : *act;
                                             const ggml_tensor d_c = collapse ? htp_tensor_collapse_rows(dst) : *dst;
                                             struct htp_mm_kernel_params gk;
-                                            if (htp_kparams_solve_mmnx_glu(ctx, w_gate, w_up,
-                                                    &x_c, &d_c, (uint8_t) glu.htp_opcode, &gk)) {
+                                            memset(&gk, 0, sizeof(gk));
+                                            gk.glu_op = (uint8_t) glu.htp_opcode;
+                                            htp_opnode glu_tmp(HTP_OP_MUL_MAT_NX_GLU);
+                                            glu_tmp.inputs  = { w_gate, w_up, &x_c };
+                                            glu_tmp.outputs = { &d_c };
+                                            glu_tmp.set_kparams(gk);
+                                            if (htp_kparams_solve(ctx, glu_tmp)) {
+                                                memcpy(&gk, glu_tmp.kernel_params, sizeof(gk));
                                                 memcpy(op.kernel_params, &gk, sizeof(gk));
                                                 op.htp_opcode = HTP_OP_MUL_MAT_NX_GLU;
                                                 op.src_idx[0] = w_gate_i;
@@ -6949,7 +7005,8 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
         if (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_TILED) {
             auto it = ctx->tiled_pool_offsets.find(t->data);
             if (it != ctx->tiled_pool_offsets.end()) {
-                const int dsp_type = ggml_is_quantized(t->type)
+                const bool is_quant = htp_is_quantized_weight_type(t->type);
+                const int dsp_type = is_quant
                     ? (int)ggml_hexagon_weight_dsp_type(t->type) : (int)GGML_TYPE_F16;
                 td->type = (int32_t)dsp_type;
                 const int32_t tile_k = (int32_t)htp_tensor_get_tile_k(dsp_type);
@@ -6958,7 +7015,7 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 // keep logical ne[] (matches upstream); pad only in the tiled nb[] math
                 td->ne[0] = (int32_t)t->ne[0];
                 td->ne[1] = (int32_t)t->ne[1];
-                if (!ggml_is_quantized(t->type)) {
+                if (!is_quant) {
                     td->nb[0] = (int32_t)sizeof(ggml_fp16_t);
                 }
                 // nb[1] is used by NPU DMA as weight_stride = weight + nc * nb[1].
@@ -6968,7 +7025,7 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
                 td->nb[2] = td->nb[1] * ne1_p;
                 td->nb[3] = td->nb[2] * (int32_t)t->ne[2];
                 td->data_len = (uint32_t)ggml_hexagon_repacked_size(
-                    ggml_is_quantized(t->type) ? t->type : GGML_TYPE_F16,
+                    is_quant ? t->type : GGML_TYPE_F16,
                     t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
                 td->data_offset = it->second;
                 // 3 = weight + tiled-repacked (incl. F16/F32/BF16 lowered to F16
@@ -7897,6 +7954,8 @@ ggml_backend_reg_t ggml_backend_hexagon_reg() {
             static_assert((unsigned int) HTP_TYPE_Q1_0 == (unsigned int) GGML_TYPE_Q1_0,
                           "please update hexagon_type to match ggml_type");
             static_assert((unsigned int) HTP_TYPE_Q2_0 == (unsigned int) GGML_TYPE_Q2_0,
+                          "please update hexagon_type to match ggml_type");
+            static_assert((unsigned int) HTP_TYPE_F8_E4M3 == (unsigned int) GGML_TYPE_F8_E4M3,
                           "please update hexagon_type to match ggml_type");
 
             int ret = htpdrv_init();

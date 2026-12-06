@@ -222,6 +222,7 @@ static const char * htp_op_short_name(unsigned int op) {
         case HTP_OP_UPSCALE:         return "UPSCALE";
         case HTP_OP_DSV4_HC_PRE:     return "DSV4_HC_PRE";
         case HTP_OP_DSV4_HC_POST:    return "DSV4_HC_POST";
+        case HTP_OP_DSV4_HC_COMB:    return "DSV4_HC_COMB";
         case HTP_OP_LIGHTNING_INDEXER: return "LIGHTNING_INDEXER";
         case HTP_OP_GATED_DELTA_NET: return "GATED_DELTA_NET";
         case HTP_OP_ROLL:            return "ROLL";
@@ -958,6 +959,7 @@ static const htp_op_func_t g_op_dispatch[HTP_OP_INVALID] = {
     [HTP_OP_CONV_3D]         = op_conv_2d,
     [HTP_OP_DSV4_HC_PRE]     = op_dsv4_hc_pre,
     [HTP_OP_DSV4_HC_POST]    = op_dsv4_hc_post,
+    [HTP_OP_DSV4_HC_COMB]    = op_dsv4_hc_comb,
     [HTP_OP_LIGHTNING_INDEXER] = op_lightning_indexer,
     [HTP_OP_GATED_DELTA_NET] = op_gated_delta_net,
     [HTP_OP_ROLL]            = op_roll,
@@ -1133,6 +1135,7 @@ static int ggml_op_to_htp_op(int32_t ggml_op, const int32_t * op_params,
         case GGML_OP_UPSCALE: *htp_op = HTP_OP_UPSCALE;     return 0;
         case GGML_OP_DSV4_HC_PRE: *htp_op = HTP_OP_DSV4_HC_PRE; return 0;
         case GGML_OP_DSV4_HC_POST: *htp_op = HTP_OP_DSV4_HC_POST; return 0;
+        case GGML_OP_DSV4_HC_COMB: *htp_op = HTP_OP_DSV4_HC_COMB; return 0;
         case GGML_OP_LIGHTNING_INDEXER: *htp_op = HTP_OP_LIGHTNING_INDEXER; return 0;
         case GGML_OP_GATED_DELTA_NET: *htp_op = HTP_OP_GATED_DELTA_NET; return 0;
         case GGML_OP_ROLL:   *htp_op = HTP_OP_ROLL;        return 0;
@@ -1347,7 +1350,7 @@ static bool build_mm_hmx_params(struct htp_ops_context * octx,
     if (best_act_threads == 0) return false;
 
     kparams->n_hmx             = 1;
-    kparams->pipeline           = pipeline ? 1 : 0;
+    kparams->flags             = pipeline ? HTP_MM_FLAG_PIPELINE : 0;
     kparams->m_chunk            = (int32_t) best_m_chunk;
     kparams->n_chunk            = (int32_t) best_n_chunk;
     kparams->n_hvx          = n_threads;
@@ -1357,8 +1360,8 @@ static bool build_mm_hmx_params(struct htp_ops_context * octx,
     kparams->act_row_size       = (int32_t) htp_mm_tiled_act_row_size(wtype, ne10);
     kparams->vtcm_size          = (int32_t) best_vtcm_size;
     kparams->n_prefetch         = 16;
-    kparams->kernel_type        = is_batched ? HTP_MM_KERNEL_HMX_BATCHED
-                                             : HTP_MM_KERNEL_HMX_2D;
+    kparams->kernel_type        = is_batched ? HTP_MM_KERNEL_HMX_F16_BATCHED
+                                             : HTP_MM_KERNEL_HMX_F16_2D;
     // Used by HMX kernels for activation DMA/work split (matmul-ops.c).
     kparams->div_n_act_hvx  = init_fastdiv_values((uint32_t) best_act_threads);
     kparams->div_ne00_padded    = init_fastdiv_values((uint32_t) ne00_padded);
@@ -2489,9 +2492,9 @@ AEEResult ggml_htp_execute_batch(remote_handle64 h, uint32_t batch_offset, uint3
 
         if (htp_op == HTP_OP_GATED_DELTA_NET) {
             const struct htp_gdn_kernel_params * gk = (const struct htp_gdn_kernel_params *) octx.kernel_params;
-            GGMLHEXAGON_LOG_VERBOSE("[DSP-GDN-KP] op%u ktype=%u ch=%u nch=%u bh=%u nth=%u",
+            GGMLHEXAGON_LOG_VERBOSE("[DSP-GDN-KP] op%u ktype=%u ch=%u nch=%u hg=%u ng=%u nth=%u",
                                     i, gk->kernel_type, gk->chunk_size, gk->n_chunks,
-                                    gk->n_heads_batch, gk->n_hvx);
+                                    gk->n_heads_group, gk->n_groups, gk->n_hvx);
             GGMLHEXAGON_LOG_VERBOSE("[DSP-GDN-KP] op%u Sv=%u H=%u nt=%u ns=%u K=%u rows=%u kda=%u vtcm=%u",
                                     i, gk->S_v, gk->H, gk->n_tokens, gk->n_seqs, gk->K,
                                     gk->total_rows, gk->kda, gk->vtcm_size);

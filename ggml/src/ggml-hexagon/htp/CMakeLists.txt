@@ -21,6 +21,9 @@ set(HTP_OPS_SRCS
     hmx-queue.c
     htp-tensor.c
     matmul-ops.c
+    matmul-hmx-w8a8.c
+    matmul-hmx-f16.c
+    matmul-hvx.c
     flash-attn-ops.c
     gated-delta-net-ops.c
     binary-ops.c
@@ -47,6 +50,7 @@ set(HTP_OPS_SRCS
     argsort-ops.c
     im2col-ops.c
     conv2d-ops.c
+    conv2d-dw-ops.c
     roll-ops.c
     pool-ops.c
     upscale-ops.c
