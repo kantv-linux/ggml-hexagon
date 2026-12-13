@@ -1049,6 +1049,7 @@ static inline bool htp_storage_type_is_tiled(int type) {
     switch (type) {
         case HTP_TYPE_Q4_0:
         case HTP_TYPE_IQ4_NL:
+        case HTP_TYPE_IQ4_XS:
         case HTP_TYPE_Q4_1:
         case HTP_TYPE_Q4_K:
         case HTP_TYPE_Q8_0:
@@ -1276,6 +1277,7 @@ static bool build_mm_hmx_params(struct htp_ops_context * octx,
 
     const bool is_repack = (wtype == HTP_TYPE_Q4_0 || wtype == HTP_TYPE_Q4_1 ||
                             wtype == HTP_TYPE_Q8_0 || wtype == HTP_TYPE_IQ4_NL ||
+                            wtype == HTP_TYPE_IQ4_XS ||
                             wtype == HTP_TYPE_MXFP4 || wtype == HTP_TYPE_Q3_K ||
                             wtype == HTP_TYPE_Q2_K || wtype == HTP_TYPE_Q1_0 ||
                             wtype == HTP_TYPE_Q2_0);
