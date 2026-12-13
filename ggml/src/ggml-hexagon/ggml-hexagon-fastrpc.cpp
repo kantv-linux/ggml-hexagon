@@ -147,7 +147,7 @@ int    opt_opqueue     = 8;
 int    opt_optrace     = 0;
 int    opt_oppoll      = 0;
 int    opt_opfusion    = 1;
-int    opt_oplower     = 1;   // lower internal F32 ops to F16 (0: off, 1: on)
+int    opt_oplower     = 0;   // lower internal F32 ops to F16 (0: off, 1: on). Default off: enabling it garbles output after the 2026-12 upstream kernel updates (see cfg); costs ~31% pp1024 on gemma4-e2b.
 // fastrpc keeps activations in a host-MAPPED mempool, so is_host() is true even
 // for pure internal activations the CPU never reads. Candidate roots are gated
 // on "not INPUT/OUTPUT/PARAM + DSP-produced" instead (see htp_lower_is_root_candidate).
@@ -468,11 +468,11 @@ static inline enum htp_op_code ggmlhexagon_solve_kparams(
     // against an F16 descriptor and execute_op_binary walks off the end of the
     // row. Lower the views first so the solve matches the descriptor - the same
     // workaround the matmul precompute already uses. Identity when untagged.
-    if (ggml_hexagon_tensor_is_lowered_f16(node)) {
+    if (htp_tensor_is_stored_f16(node)) {
         ggml_tensor src_l[GGML_MAX_SRC];
         ggml_tensor n = htp_tensor_lower_f16(node);
         for (int i = 0; i < GGML_MAX_SRC; i++) {
-            if (node->src[i] && ggml_hexagon_tensor_is_lowered_f16(node->src[i])) {
+            if (node->src[i] && htp_tensor_is_stored_f16(node->src[i])) {
                 src_l[i] = htp_tensor_lower_f16(node->src[i]);
                 n.src[i] = &src_l[i];
             }
@@ -480,11 +480,11 @@ static inline enum htp_op_code ggmlhexagon_solve_kparams(
         return htp_kparams_solve(sess, &n, kparams) ? opcode : HTP_OP_INVALID;
     }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (node->src[i] && ggml_hexagon_tensor_is_lowered_f16(node->src[i])) {
+        if (node->src[i] && htp_tensor_is_stored_f16(node->src[i])) {
             ggml_tensor src_l[GGML_MAX_SRC];
             ggml_tensor n = *node;
             for (int j = 0; j < GGML_MAX_SRC; j++) {
-                if (node->src[j] && ggml_hexagon_tensor_is_lowered_f16(node->src[j])) {
+                if (node->src[j] && htp_tensor_is_stored_f16(node->src[j])) {
                     src_l[j] = htp_tensor_lower_f16(node->src[j]);
                     n.src[j] = &src_l[j];
                 }
@@ -1201,9 +1201,11 @@ static void ggmlhexagon_load_cfg() {
     hexagoncfg_instance.get_intvalue("cdsp", "dsp_cache_trace_bit1", g_hexagon_appcfg.dsp_cache_trace_bit1, 0);
     hexagoncfg_instance.get_intvalue("cdsp", "enable_graph_optimize", g_hexagon_appcfg.enable_graph_optimize, 1);
     hexagoncfg_instance.get_intvalue("cdsp", "enable_graph_cache", g_hexagon_appcfg.enable_graph_cache, 1);
-    // F16 activation lowering: on by default. Measured +31% pp1024 and +0.7%
-    // tg128 on gemma4-e2b (activations are 1 row in decode, so TG is immune).
-    hexagoncfg_instance.get_intvalue("cdsp", "oplower", opt_oplower, 1);
+    // F16 activation lowering: off by default as a correctness workaround -
+    // enabling it garbles output after the 2026-12 upstream kernel updates.
+    // When the regression is fixed, restore the old default (1): measured
+    // +31% pp1024 and +0.7% tg128 on gemma4-e2b (TG is immune: 1 row in decode).
+    hexagoncfg_instance.get_intvalue("cdsp", "oplower", opt_oplower, 0);
     hexagoncfg_instance.get_floatvalue("cdsp", "mirror_threshold", g_hexagon_appcfg.mirror_threshold, 0.9f);
     hexagoncfg_instance.get_stringvalue("cdsp", "enabled_ops", g_hexagon_appcfg.enabled_ops, "");
     hexagoncfg_instance.get_stringvalue("cdsp", "disabled_ops", g_hexagon_appcfg.disabled_ops, "none");
@@ -1601,7 +1603,7 @@ static inline bool ggml_hexagon_is_repack_type(enum ggml_type type) {
            type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
            type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q2_K ||
            type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0 ||
-           type == GGML_TYPE_F8_E4M3;
+           type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_F8_E4M3;
 }
 
 // Some weight types are stored in a different format than their logical ggml
@@ -2915,11 +2917,11 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
     // derivations match the shipped tensor descriptor. Identity when untagged.
     ggml_tensor act_l;
     ggml_tensor dst_l;
-    if (act && ggml_hexagon_tensor_is_lowered_f16(act)) {
+    if (act && htp_tensor_is_stored_f16(act)) {
         act_l = htp_tensor_lower_f16(act);
         act   = &act_l;
     }
-    if (dst && ggml_hexagon_tensor_is_lowered_f16(dst)) {
+    if (dst && htp_tensor_is_stored_f16(dst)) {
         dst_l = htp_tensor_lower_f16(dst);
         dst   = &dst_l;
     }
@@ -2931,7 +2933,13 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
     const int ne12 = act->ne[2];
     const int ne13 = act->ne[3];
 
-    const int wtype = (int) ggml_hexagon_weight_dsp_type((ggml_type) src0->type);
+    int wtype = (int) ggml_hexagon_weight_dsp_type((ggml_type) src0->type);
+    // F32 weights stored as F16 tiles: pick kernels and VTCM layout by the
+    // storage type like htp-kparams.cpp does (is_tiled && (F32||BF16) -> F16).
+    // tile_size(F32) is 0, which would silently route tiled F32 to the flat kernel.
+    if (wtype == GGML_TYPE_F32 && ggml_hexagon_weight_tiles_in_pool(ctx, src0)) {
+        wtype = GGML_TYPE_F16;
+    }
     const bool is_repack = ggml_hexagon_is_repack_type((ggml_type) wtype);
     const uint32_t tile_k = htp_tensor_get_tile_k(wtype);
     const int ne00_padded = is_repack ? (int) hex_round_up((uint32_t) ne00, tile_k) : ne00;
@@ -3004,6 +3012,7 @@ static void ggml_hexagon_precompute_fused_mmnx_params(
     }
 
 finalize:
+    kparams->vtcm_wtype = (uint8_t) wtype;
     kparams->div_ne12_ne1 = init_fastdiv_values((uint32_t)(ne12 * ne11));
     kparams->div_ne1      = init_fastdiv_values((uint32_t) ne11);
     kparams->div_r2       = init_fastdiv_values((uint32_t)(src0->ne[2] > 0 ? ne12 / src0->ne[2] : 1));
@@ -3171,6 +3180,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
     kparams->div_n_k_tiles      = init_fastdiv_values(n_k_tiles);
 
     kparams->kernel_type = use_grouped ? (uint8_t) HTP_MM_KERNEL_HMX_F16_BATCHED : (uint8_t) solve_ktype;
+    kparams->vtcm_wtype = (uint8_t) wtype;
     GGMLHEXAGON_LOG_DEBUG("wtype=%d k=%lld n=%lld m=%lld pip=%d mc=%d nc=%d act=%d vtcm=%d nt=%d",
             (int) wtype, (long long) src0->ne[0], (long long) src0->ne[1], (long long) ne11,
             (int) pipeline, kparams->m_chunk, kparams->n_chunk, kparams->n_act_hvx,
@@ -3210,6 +3220,7 @@ static void ggml_hexagon_precompute_hvx_mm_params(
     if (is_tiled_w && (wtype == GGML_TYPE_F16 || wtype == GGML_TYPE_F32 || wtype == GGML_TYPE_BF16)) {
         wtype = GGML_TYPE_F16;
     }
+    kparams->vtcm_wtype = (uint8_t) wtype;
     const bool is_quant     = is_tiled_w || (wtype != GGML_TYPE_F16 && wtype != GGML_TYPE_F32);
 
     if (is_quant) {
@@ -3386,11 +3397,11 @@ static void ggml_hexagon_precompute_mm_params(
     // descriptor. Identity copy when the tag is absent.
     ggml_tensor src1_l;
     ggml_tensor dst_l;
-    if (src1 && ggml_hexagon_tensor_is_lowered_f16(src1)) {
+    if (src1 && htp_tensor_is_stored_f16(src1)) {
         src1_l = htp_tensor_lower_f16(src1);
         src1   = &src1_l;
     }
-    if (dst && ggml_hexagon_tensor_is_lowered_f16(dst)) {
+    if (dst && htp_tensor_is_stored_f16(dst)) {
         dst_l = htp_tensor_lower_f16(dst);
         dst   = &dst_l;
     }
@@ -3604,6 +3615,7 @@ static bool ggmlhexagon_supported_mul_mat(const struct ggml_tensor * dst,
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
@@ -5182,6 +5194,7 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_IQ2_XXS:
@@ -7940,6 +7953,8 @@ ggml_backend_reg_t ggml_backend_hexagon_reg() {
             static_assert((unsigned int) HTP_TYPE_IQ2_XXS == (unsigned int) GGML_TYPE_IQ2_XXS,
                           "please update hexagon_type to match ggml_type");
             static_assert((unsigned int) HTP_TYPE_IQ4_NL == (unsigned int) GGML_TYPE_IQ4_NL,
+                          "please update hexagon_type to match ggml_type");
+            static_assert((unsigned int) HTP_TYPE_IQ4_XS == (unsigned int) GGML_TYPE_IQ4_XS,
                           "please update hexagon_type to match ggml_type");
             static_assert((unsigned int) HTP_TYPE_Q4_K == (unsigned int) GGML_TYPE_Q4_K,
                           "please update hexagon_type to match ggml_type");
